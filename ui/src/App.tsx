@@ -156,7 +156,7 @@ function computeDagPositions(nodes: DagNode[]): Record<string, { x: number; y: n
 export function App() {
   const apiBase = useMemo(() => resolveApiBase(), []);
   const [layer, setLayer] = useState<"execution" | "architecture">("execution");
-  const [drawerTab, setDrawerTab] = useState<"inspector" | "fp" | "memory">("inspector");
+  const [drawerTab, setDrawerTab] = useState<"inspector" | "fp" | "memory" | "project">("inspector");
   const [manifest, setManifest] = useState<Manifest | null>(null);
   const [runs, setRuns] = useState<DagRun[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string>("");
@@ -170,6 +170,14 @@ export function App() {
   const [newTaskGoal, setNewTaskGoal] = useState("");
   const [taskNotice, setTaskNotice] = useState("");
   const [overridePrompt, setOverridePrompt] = useState("");
+
+  const [projName, setProjName] = useState("");
+  const [projType, setProjType] = useState("enterprise-ai-platform");
+  const [projDesc, setProjDesc] = useState("");
+  const [projBizDesc, setProjBizDesc] = useState("");
+  const [projTagsText, setProjTagsText] = useState("");
+  const [projCustom, setProjCustom] = useState("");
+  const [projNotice, setProjNotice] = useState("");
 
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
   const [memoryScope, setMemoryScope] = useState<MemoryScope>("all");
@@ -243,6 +251,16 @@ export function App() {
       }
     })();
   }, [apiBase, fetchHealth]);
+
+  useEffect(() => {
+    if (!manifest) return;
+    setProjName(manifest.project.name ?? "");
+    setProjType(manifest.project.projectType ?? "multi-repo-app");
+    setProjDesc(manifest.project.description ?? "");
+    setProjBizDesc(manifest.project.businessDescription ?? "");
+    setProjTagsText((manifest.project.tags ?? []).join(", "));
+    setProjCustom(manifest.project.customInstructions ?? "");
+  }, [manifest]);
 
   useEffect(() => {
     fetchMemories(memoryScope).catch(() => {});
@@ -405,6 +423,30 @@ export function App() {
     }
   }
 
+  async function saveProjectProfile() {
+    const tags = projTagsText
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const res = await fetch(`${apiBase}/api/manifest/project`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: projName.trim() || "project",
+        projectType: projType.trim() || "multi-repo-app",
+        description: projDesc.trim(),
+        businessDescription: projBizDesc.trim(),
+        tags,
+        customInstructions: projCustom.trim(),
+      }),
+    });
+    if (res.ok) {
+      setManifest(await res.json());
+      setProjNotice("Saved");
+      setTimeout(() => setProjNotice(""), 2500);
+    }
+  }
+
   async function submitMemory() {
     if (!newMemTitle.trim() || !newMemContent.trim()) return;
     const res = await fetch(`${apiBase}/api/memory`, {
@@ -431,6 +473,9 @@ export function App() {
       <header className="topbar">
         <div className="topbar-left">
           <span className="brand">VS Code Harness</span>
+          {manifest?.project?.projectType && (
+            <span className="pill">{manifest.project.projectType}</span>
+          )}
           <span className={`pill ${wsConnected ? "ok" : ""}`}>
             {wsConnected ? "WS Live" : "WS Disconnected"}
           </span>
@@ -496,6 +541,12 @@ export function App() {
             onClick={() => setDrawerTab("memory")}
           >
             Memory ({memories.length})
+          </button>
+          <button
+            className={drawerTab === "project" ? "active" : ""}
+            onClick={() => setDrawerTab("project")}
+          >
+            Project
           </button>
         </div>
       </header>
@@ -781,6 +832,82 @@ export function App() {
                     <div>{m.content}</div>
                   </div>
                 ))}
+              </div>
+            </>
+          )}
+
+          {drawerTab === "project" && (
+            <>
+              <div>
+                <h4 className="section-title">Project Type &amp; Business Profile</h4>
+                <div className="card col">
+                  <label className="node-sub">Project Name</label>
+                  <input
+                    value={projName}
+                    onChange={(e) => setProjName(e.target.value)}
+                    placeholder="enterprise-ai-platform"
+                  />
+
+                  <label className="node-sub">Project Type</label>
+                  <input
+                    list="project-type-presets"
+                    value={projType}
+                    onChange={(e) => setProjType(e.target.value)}
+                    placeholder="enterprise-ai-platform"
+                  />
+                  <datalist id="project-type-presets">
+                    <option value="enterprise-ai-platform" />
+                    <option value="single-repo-app" />
+                    <option value="microservices" />
+                    <option value="internal-portal" />
+                  </datalist>
+
+                  <label className="node-sub">Business Description</label>
+                  <textarea
+                    rows={3}
+                    value={projBizDesc}
+                    onChange={(e) => setProjBizDesc(e.target.value)}
+                    placeholder="What does this product do for the business?"
+                  />
+
+                  <label className="node-sub">Technical Summary</label>
+                  <input
+                    value={projDesc}
+                    onChange={(e) => setProjDesc(e.target.value)}
+                    placeholder="Stack summary..."
+                  />
+
+                  <label className="node-sub">High-Level Tags (comma-separated)</label>
+                  <input
+                    value={projTagsText}
+                    onChange={(e) => setProjTagsText(e.target.value)}
+                    placeholder="enterprise, ldap-sso, neo4j-graph"
+                  />
+                  <div className="row">
+                    {projTagsText
+                      .split(",")
+                      .map((t) => t.trim())
+                      .filter(Boolean)
+                      .map((tag) => (
+                        <span key={tag} className="pill">
+                          {tag}
+                        </span>
+                      ))}
+                  </div>
+
+                  <label className="node-sub">Custom High-Level Guardrails</label>
+                  <textarea
+                    rows={3}
+                    value={projCustom}
+                    onChange={(e) => setProjCustom(e.target.value)}
+                    placeholder="Global rules injected into every node..."
+                  />
+
+                  <div className="row">
+                    <button onClick={saveProjectProfile}>Save Project Profile</button>
+                    {projNotice && <span className="pill ok">{projNotice}</span>}
+                  </div>
+                </div>
               </div>
             </>
           )}

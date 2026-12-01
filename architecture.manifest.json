@@ -2,7 +2,11 @@
   "version": "2.0",
   "project": {
     "name": "enterprise-ai-platform",
+    "projectType": "enterprise-ai-platform",
     "description": "Multi-repo AI platform (Angular 22 UI, Spring 4.1.3 BFF, Python Flask/LangGraph Core, Neo4j 5.26 + PostgreSQL)",
+    "businessDescription": "Internal enterprise AI chat, Neo4j dependency visualization, and admin platform with LDAP authentication.",
+    "tags": ["enterprise", "ldap-sso", "rag-langgraph", "neo4j-graph"],
+    "customInstructions": "",
     "maxRetries": 3,
     "llmLimits": {
       "maxInputTokens": 200000,

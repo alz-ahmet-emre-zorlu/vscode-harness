@@ -314,3 +314,32 @@ def test_gates_false_positive_report_and_task_queue_endpoints(tmp_settings: Harn
         q_resp = client.post("/api/tasks/queue", json={"goal": "Check chat UI", "source": "ui"})
         assert q_resp.status_code == 200
         assert len(client.get("/api/tasks/queue").json()) == 1
+
+
+def test_project_profile_update_and_context_injection(tmp_settings: HarnessSettings) -> None:
+    app = create_app(settings=tmp_settings)
+    with TestClient(app) as client:
+        upd = client.put(
+            "/api/manifest/project",
+            json={
+                "name": "corp-rag-hub",
+                "projectType": "enterprise-ai-platform",
+                "description": "Internal AI suite",
+                "businessDescription": "Banking compliance RAG assistant with LDAP SSO",
+                "tags": ["banking", "ldap", "strict-audit"],
+                "customInstructions": "Never log PII in Langfuse traces",
+            },
+        )
+        assert upd.status_code == 200
+        proj = upd.json()["project"]
+        assert proj["projectType"] == "enterprise-ai-platform"
+        assert "strict-audit" in proj["tags"]
+
+        run_id = client.post(
+            "/api/runs",
+            json={"goal": "Add trace sanitizer", "nodes": [{"id": "c1", "title": "Sanitize traces", "repo": "core"}]},
+        ).json()["id"]
+        ctx = client.post(f"/api/runs/{run_id}/context/c1", json={}).json()
+        assert "Banking compliance RAG assistant with LDAP SSO" in ctx["prompt_context"]
+        assert "Never log PII in Langfuse traces" in ctx["prompt_context"]
+        assert "strict-audit" in ctx["prompt_context"]

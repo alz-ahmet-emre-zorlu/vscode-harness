@@ -40,9 +40,22 @@ class LlmLimits(BaseModel):
 
 class ProjectMeta(BaseModel):
     name: str
+    projectType: str = "multi-repo-app"
     description: str = ""
+    businessDescription: str = ""
+    tags: list[str] = Field(default_factory=list)
+    customInstructions: str = ""
     maxRetries: int = 3
     llmLimits: LlmLimits = Field(default_factory=LlmLimits)
+
+
+class UpdateProjectProfileRequest(BaseModel):
+    name: str
+    projectType: str = "multi-repo-app"
+    description: str = ""
+    businessDescription: str = ""
+    tags: list[str] = Field(default_factory=list)
+    customInstructions: str = ""
 
 
 class AuthConfig(BaseModel):

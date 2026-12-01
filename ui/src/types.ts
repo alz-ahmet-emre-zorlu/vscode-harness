@@ -109,7 +109,11 @@ export interface MemoryEntry {
 export interface Manifest {
   project: {
     name: string;
+    projectType?: string;
     description: string;
+    businessDescription?: string;
+    tags?: string[];
+    customInstructions?: string;
     maxRetries: number;
     llmLimits: {
       maxInputTokens: number;

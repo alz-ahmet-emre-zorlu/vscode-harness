@@ -96,6 +96,18 @@ class HierarchicalContextBuilder:
         repo_cfg = self.manifest.repos.get(node.repo)
         sections: list[tuple[str, str]] = []
 
+        proj = self.manifest.project
+        biz_lines = [
+            f"- Project: {proj.name} ({proj.projectType})",
+        ]
+        if proj.businessDescription.strip():
+            biz_lines.append(f"- Business Domain: {proj.businessDescription.strip()}")
+        if proj.tags:
+            biz_lines.append(f"- High-Level Tags: {', '.join(proj.tags)}")
+        if proj.customInstructions.strip():
+            biz_lines.append(f"- Custom Guardrails: {proj.customInstructions.strip()}")
+        sections.append(("project_profile", "## Project Business Context\n" + "\n".join(biz_lines)))
+
         sections.append(
             (
                 "task",

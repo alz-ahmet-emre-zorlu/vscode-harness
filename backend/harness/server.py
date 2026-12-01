@@ -33,6 +33,7 @@ from .models import (
     OverrideRequest,
     TaskQueueItem,
     TaskQueueRequest,
+    UpdateProjectProfileRequest,
     VerifyNodeRequest,
 )
 from .repo_discovery import discover_workspace_repos
@@ -126,6 +127,23 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
     @app.get("/api/manifest")
     def get_manifest() -> dict[str, Any]:
         return manifest.model_dump(by_alias=True)
+
+    @app.put("/api/manifest/project")
+    async def update_project_profile(req: UpdateProjectProfileRequest) -> dict[str, Any]:
+        manifest.project.name = req.name
+        manifest.project.projectType = req.projectType
+        manifest.project.description = req.description
+        manifest.project.businessDescription = req.businessDescription
+        manifest.project.tags = [t.strip() for t in req.tags if t.strip()]
+        manifest.project.customInstructions = req.customInstructions
+        cfg.manifest_path.write_text(
+            json.dumps(manifest.model_dump(by_alias=True), indent=2),
+            encoding="utf-8",
+        )
+        refresh_manifest_dependents()
+        dumped = manifest.model_dump(by_alias=True)
+        await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
+        return dumped
 
     @app.post("/api/manifest/discover", response_model=DiscoveryResult)
     def discover_manifest_repos(req: DiscoverRequest) -> DiscoveryResult:
