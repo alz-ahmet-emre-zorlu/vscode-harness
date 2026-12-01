@@ -1,0 +1,23 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+out/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Environment & local state
+.env
+.env.*
+!.env.example
+.harness/runs/
+.harness/screenshots/
+.harness/memory.json
+
+# OS & editor
+.DS_Store
+*.vsix
+.vscode-test/

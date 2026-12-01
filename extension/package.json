@@ -1,0 +1,102 @@
+{
+  "name": "vscode-harness",
+  "displayName": "VS Code Autonomous Harness",
+  "description": "Autonomous multi-repo DAG orchestrator with Copilot LM bridge, scoped memory, and live React Flow execution graph.",
+  "version": "0.1.0",
+  "publisher": "demonare",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Chat",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "vscode-harness.openGraph",
+        "title": "Harness: Open Live Execution Graph"
+      },
+      {
+        "command": "vscode-harness.stopActiveRun",
+        "title": "Harness: Pause Active Run"
+      }
+    ],
+    "chatParticipants": [
+      {
+        "id": "vscode-harness.participant",
+        "name": "harness",
+        "fullName": "Autonomous Harness",
+        "description": "Plans and executes multi-repo (UI/BFF/Core/DB) tasks until completion with live DAG graph.",
+        "isSticky": true,
+        "commands": [
+          {
+            "name": "run",
+            "description": "Plan a DAG and run autonomously until all nodes pass verification"
+          },
+          {
+            "name": "browser",
+            "description": "Inspect local UI routes via Playwright (with LDAP login if configured)"
+          },
+          {
+            "name": "memory",
+            "description": "Show or add project/repo-scoped memory entries"
+          },
+          {
+            "name": "status",
+            "description": "Show current DAG run status"
+          },
+          {
+            "name": "stop",
+            "description": "Pause the active autonomous run"
+          }
+        ]
+      }
+    ],
+    "configuration": {
+      "title": "VS Code Harness",
+      "properties": {
+        "vscodeHarness.backendUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8765",
+          "description": "URL of the local Python harness backend."
+        },
+        "vscodeHarness.maxConcurrentRequests": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 2,
+          "description": "Max concurrent Copilot LM requests (hard-clamped to 1-2 to avoid 3rd-request failure)."
+        },
+        "vscodeHarness.inputTokenSoftCap": {
+          "type": "integer",
+          "default": 160000,
+          "description": "Soft cap for prompt input tokens within the 200k model window."
+        },
+        "vscodeHarness.maxOutputTokens": {
+          "type": "integer",
+          "default": 32000,
+          "description": "Target output token budget."
+        },
+        "vscodeHarness.modelFamily": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Copilot model family filter; empty auto-selects the first available Copilot model."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "^1.95.0",
+    "typescript": "^5.8.2"
+  }
+}

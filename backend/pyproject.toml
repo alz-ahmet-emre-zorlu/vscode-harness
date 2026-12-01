@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vscode-harness-backend"
+version = "0.1.0"
+description = "Autonomous multi-repo DAG orchestrator, Neo4j memory store, and browser verification backend for VS Code Harness"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.34.0",
+    "pydantic>=2.10.0",
+    "neo4j>=5.26.0",
+    "httpx>=0.28.0",
+]
+
+[project.optional-dependencies]
+browser = ["playwright>=1.49.0"]
+dev = ["pytest>=8.3.0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["harness*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

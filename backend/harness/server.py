@@ -1,0 +1,299 @@
+"""FastAPI + WebSocket orchestrator server for VS Code Harness."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+
+from .browser_inspector import BrowserInspector
+from .config import HarnessSettings, load_manifest, load_settings
+from .context_builder import HierarchicalContextBuilder
+from .dag_engine import DagEngine
+from .memory import MemoryStore
+from .models import (
+    BrowserInspectRequest,
+    ContextBuildRequest,
+    ContextBuildResponse,
+    CreateMemoryRequest,
+    CreateRunRequest,
+    DagRun,
+    MemoryEntry,
+    MemoryScope,
+    NodeStatusUpdate,
+    OverrideRequest,
+    VerifyNodeRequest,
+)
+from .verifier import Verifier
+
+
+class ConnectionManager:
+    def __init__(self) -> None:
+        self._clients: set[WebSocket] = set()
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self._clients.add(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        self._clients.discard(ws)
+
+    async def broadcast(self, event_type: str, payload: Any) -> None:
+        dead: list[WebSocket] = []
+        message = {"type": event_type, "payload": payload}
+        for ws in list(self._clients):
+            try:
+                await ws.send_json(message)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._clients.discard(ws)
+
+
+def create_app(settings: HarnessSettings | None = None) -> FastAPI:
+    cfg = settings or load_settings()
+    manifest = load_manifest(cfg.manifest_path)
+
+    memory_store = MemoryStore(
+        fallback_path=cfg.state_dir / "memory.json",
+        neo4j_uri=cfg.neo4j_uri,
+        neo4j_user=cfg.neo4j_user,
+        neo4j_password=cfg.neo4j_password,
+    )
+    engine = DagEngine(manifest=manifest, state_dir=cfg.state_dir)
+    context_builder = HierarchicalContextBuilder(manifest=manifest, memory_store=memory_store)
+    verifier = Verifier(manifest=manifest, workspace_root=cfg.workspace_root)
+    browser_inspector = BrowserInspector(
+        manifest=manifest,
+        screenshots_dir=cfg.screenshots_dir,
+        default_ui_url=cfg.ui_url,
+        ldap_user=cfg.ldap_user,
+        ldap_password=cfg.ldap_password,
+    )
+    ws_manager = ConnectionManager()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            memory_store.close()
+
+    app = FastAPI(title="VS Code Harness Backend", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    async def emit_run(run: DagRun) -> None:
+        memory_store.sync_run(run)
+        await ws_manager.broadcast("GRAPH_UPDATE", run.model_dump(mode="json"))
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "project": manifest.project.name,
+            "memory_backend": memory_store.get_backend_mode(),
+            "llm_limits": manifest.project.llmLimits.model_dump(),
+        }
+
+    @app.get("/api/manifest")
+    def get_manifest() -> dict[str, Any]:
+        return manifest.model_dump(by_alias=True)
+
+    @app.post("/api/runs", response_model=DagRun)
+    async def create_run(req: CreateRunRequest) -> DagRun:
+        run = engine.create_run(req)
+        await emit_run(run)
+        return run
+
+    @app.get("/api/runs", response_model=list[DagRun])
+    def list_runs() -> list[DagRun]:
+        return engine.list_runs()
+
+    @app.get("/api/runs/{run_id}", response_model=DagRun)
+    def get_run(run_id: str) -> DagRun:
+        try:
+            return engine.get_run(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/runs/{run_id}/next")
+    def get_next_node(run_id: str) -> dict[str, Any]:
+        try:
+            run = engine.get_run(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        node = engine.next_ready_node(run_id)
+        return {
+            "run_status": run.status,
+            "paused": run.paused,
+            "node": node.model_dump(mode="json") if node else None,
+        }
+
+    @app.post("/api/runs/{run_id}/nodes/{node_id}/status", response_model=DagRun)
+    async def update_node_status(
+        run_id: str, node_id: str, update: NodeStatusUpdate
+    ) -> DagRun:
+        try:
+            run = engine.update_node_status(run_id, node_id, update)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        await emit_run(run)
+        return run
+
+    @app.post("/api/runs/{run_id}/nodes/{node_id}/override", response_model=DagRun)
+    async def override_node(
+        run_id: str, node_id: str, body: OverrideRequest
+    ) -> DagRun:
+        try:
+            run = engine.manual_override(run_id, node_id, body.prompt, resume=body.resume)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        await emit_run(run)
+        return run
+
+    @app.post("/api/runs/{run_id}/nodes/{node_id}/verify", response_model=DagRun)
+    async def verify_node(
+        run_id: str, node_id: str, body: VerifyNodeRequest | None = None
+    ) -> DagRun:
+        try:
+            node = engine.get_node(run_id, node_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        cmds = body.commands if body else None
+        results = await asyncio.to_thread(verifier.run_commands, node.repo, cmds)
+        run = engine.record_verification(run_id, node_id, results)
+        await emit_run(run)
+        return run
+
+    @app.post("/api/runs/{run_id}/pause", response_model=DagRun)
+    async def pause_run(run_id: str) -> DagRun:
+        try:
+            run = engine.pause_run(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        await emit_run(run)
+        return run
+
+    @app.post("/api/runs/{run_id}/resume", response_model=DagRun)
+    async def resume_run(run_id: str) -> DagRun:
+        try:
+            run = engine.resume_run(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        await emit_run(run)
+        return run
+
+    @app.post("/api/runs/{run_id}/context/{node_id}", response_model=ContextBuildResponse)
+    def build_context(
+        run_id: str, node_id: str, body: ContextBuildRequest | None = None
+    ) -> ContextBuildResponse:
+        try:
+            node = engine.get_node(run_id, node_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        req = body or ContextBuildRequest()
+        return context_builder.build(
+            node=node,
+            file_snippets=req.file_snippets,
+            extra_notes=req.extra_notes,
+            soft_cap_tokens=req.soft_cap_tokens,
+        )
+
+    @app.post("/api/browser/inspect")
+    async def inspect_browser(
+        body: BrowserInspectRequest,
+        run_id: str | None = Query(default=None),
+        node_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        checks = await browser_inspector.inspect(
+            routes=body.routes,
+            base_url=body.base_url,
+            login_first=body.login_first,
+        )
+        if run_id and node_id and checks:
+            try:
+                run = engine.record_browser_check(run_id, node_id, checks[0])
+                await emit_run(run)
+            except KeyError:
+                pass
+        return {
+            "all_ok": all(c.ok for c in checks),
+            "results": [c.model_dump(mode="json") for c in checks],
+        }
+
+    @app.get("/api/memory", response_model=list[MemoryEntry])
+    def list_memory(
+        scope: MemoryScope | None = Query(default=None),
+        q: str | None = Query(default=None),
+    ) -> list[MemoryEntry]:
+        if q:
+            return memory_store.search(q, scope=scope)
+        return memory_store.list(scope=scope)
+
+    @app.post("/api/memory", response_model=MemoryEntry)
+    async def add_memory(req: CreateMemoryRequest) -> MemoryEntry:
+        entry = MemoryEntry(
+            scope=req.scope,
+            title=req.title,
+            content=req.content,
+            tags=req.tags,
+        )
+        saved = memory_store.add(entry)
+        await ws_manager.broadcast("MEMORY_UPDATE", saved.model_dump(mode="json"))
+        return saved
+
+    @app.delete("/api/memory/{entry_id}")
+    async def delete_memory(entry_id: str) -> dict[str, bool]:
+        deleted = memory_store.delete(entry_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Memory entry not found")
+        await ws_manager.broadcast("MEMORY_UPDATE", {"deleted_id": entry_id})
+        return {"deleted": True}
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(ws: WebSocket) -> None:
+        await ws_manager.connect(ws)
+        try:
+            runs = engine.list_runs()
+            if runs:
+                await ws.send_json(
+                    {"type": "GRAPH_UPDATE", "payload": runs[0].model_dump(mode="json")}
+                )
+            while True:
+                # Keep connection alive; ignore client pings.
+                await ws.receive_text()
+        except WebSocketDisconnect:
+            ws_manager.disconnect(ws)
+        except Exception:
+            ws_manager.disconnect(ws)
+
+    ui_dist = cfg.workspace_root / "ui" / "dist"
+    if ui_dist.is_dir():
+        app.mount("/", StaticFiles(directory=str(ui_dist), html=True), name="ui")
+
+    return app
+
+
+app = create_app()
+
+
+def main() -> None:
+    import uvicorn
+
+    cfg = load_settings()
+    uvicorn.run(app, host=cfg.host, port=cfg.port)
+
+
+if __name__ == "__main__":
+    main()
