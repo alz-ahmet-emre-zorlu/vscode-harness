@@ -79,6 +79,20 @@
         "npm test -- --watch=false"
       ],
       "devUrl": "http://localhost:4200",
+      "sonar": {
+        "enabled": true,
+        "url": "",
+        "projectKey": "",
+        "scope": "changed_files_only",
+        "maxIssuesPerPass": 10
+      },
+      "fortify": {
+        "enabled": true,
+        "url": "",
+        "projectKey": "",
+        "scope": "changed_files_only",
+        "maxIssuesPerPass": 10
+      },
       "routes": [
         "/login",
         "/chat",
@@ -118,7 +132,21 @@
       "verifyCommands": [
         "./mvnw test"
       ],
-      "devUrl": "http://localhost:8080"
+      "devUrl": "http://localhost:8080",
+      "sonar": {
+        "enabled": true,
+        "url": "",
+        "projectKey": "",
+        "scope": "changed_files_only",
+        "maxIssuesPerPass": 10
+      },
+      "fortify": {
+        "enabled": true,
+        "url": "",
+        "projectKey": "",
+        "scope": "changed_files_only",
+        "maxIssuesPerPass": 10
+      }
     },
     "core": {
       "label": "Python AI Core",
@@ -146,7 +174,21 @@
       "verifyCommands": [
         "pytest"
       ],
-      "devUrl": "http://localhost:5000"
+      "devUrl": "http://localhost:5000",
+      "sonar": {
+        "enabled": true,
+        "url": "",
+        "projectKey": "",
+        "scope": "changed_files_only",
+        "maxIssuesPerPass": 10
+      },
+      "fortify": {
+        "enabled": false,
+        "url": "",
+        "projectKey": "",
+        "scope": "changed_files_only",
+        "maxIssuesPerPass": 10
+      }
     }
   },
   "databases": {

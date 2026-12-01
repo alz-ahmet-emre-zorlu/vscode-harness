@@ -106,6 +106,14 @@ class GatesConfig(BaseModel):
     )
 
 
+class RepoToolConfig(BaseModel):
+    enabled: bool = True
+    url: str = ""
+    projectKey: str = ""
+    scope: Literal["changed_files_only", "full_repo"] = "changed_files_only"
+    maxIssuesPerPass: int = 10
+
+
 class RepoConfig(BaseModel):
     label: str
     path: str
@@ -119,6 +127,9 @@ class RepoConfig(BaseModel):
     swaggerPath: str | None = None
     routes: list[str] = Field(default_factory=list)
     auth: AuthConfig | None = None
+    sonar: RepoToolConfig = Field(default_factory=RepoToolConfig)
+    fortify: RepoToolConfig = Field(default_factory=RepoToolConfig)
+    extractedMeta: dict[str, str] = Field(default_factory=dict)
 
 
 class DatabaseConfig(BaseModel):
@@ -218,6 +229,8 @@ class DagEdge(BaseModel):
 class DagRun(BaseModel):
     id: str = Field(default_factory=lambda: uuid4().hex[:10])
     goal: str
+    pipeline_id: str | None = None
+    pipeline_name: str = ""
     status: Literal["RUNNING", "PAUSED", "COMPLETED", "FAILED"] = "RUNNING"
     paused: bool = False
     nodes: list[DagNode] = Field(default_factory=list)
@@ -228,6 +241,8 @@ class DagRun(BaseModel):
 
 class CreateRunRequest(BaseModel):
     goal: str
+    pipeline_id: str | None = None
+    pipeline_name: str = ""
     nodes: list[DagNode] = Field(default_factory=list)
     edges: list[DagEdge] = Field(default_factory=list)
 
@@ -329,3 +344,52 @@ class DiscoveryResult(BaseModel):
 class ApplyDiscoveryRequest(BaseModel):
     repos: dict[str, RepoConfig]
     replace_existing: bool = False
+
+
+class UpdateRepoSettingsRequest(BaseModel):
+    devUrl: str | None = None
+    verifyCommands: list[str] | None = None
+    sonar: RepoToolConfig | None = None
+    fortify: RepoToolConfig | None = None
+
+
+class PipelineDefinition(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex[:8])
+    name: str
+    description: str = ""
+    repos: list[str] = Field(default_factory=list)
+    default_goal: str = ""
+    tags: list[str] = Field(default_factory=list)
+    pinned: bool = False
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class CreatePipelineRequest(BaseModel):
+    name: str
+    description: str = ""
+    repos: list[str] = Field(default_factory=list)
+    default_goal: str = ""
+    tags: list[str] = Field(default_factory=list)
+    pinned: bool = False
+
+
+class ExecutionSummary(BaseModel):
+    id: str
+    goal: str
+    pipeline_id: str | None = None
+    pipeline_name: str = ""
+    status: Literal["RUNNING", "PAUSED", "COMPLETED", "FAILED"]
+    paused: bool
+    nodes_total: int
+    nodes_done: int
+    nodes_failed: int
+    created_at: str
+    updated_at: str
+
+
+class PaginatedExecutionsResponse(BaseModel):
+    items: list[ExecutionSummary] = Field(default_factory=list)
+    total: int
+    page: int
+    page_size: int
+    total_pages: int

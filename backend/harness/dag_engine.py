@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 from .models import (
@@ -11,10 +12,12 @@ from .models import (
     DagEdge,
     DagNode,
     DagRun,
+    ExecutionSummary,
     GateFinding,
     Manifest,
     NodeStatus,
     NodeStatusUpdate,
+    PaginatedExecutionsResponse,
     VerificationResult,
     utc_now_iso,
 )
@@ -79,13 +82,82 @@ class DagEngine:
                     )
                     existing_pairs.add((dep, node.id))
 
-        run = DagRun(goal=req.goal, nodes=nodes, edges=edges)
+        run = DagRun(
+            goal=req.goal,
+            pipeline_id=req.pipeline_id,
+            pipeline_name=req.pipeline_name,
+            nodes=nodes,
+            edges=edges,
+        )
         self._runs[run.id] = run
         self._persist_run(run)
         return run
 
     def list_runs(self) -> list[DagRun]:
         return sorted(self._runs.values(), key=lambda r: r.created_at, reverse=True)
+
+    def list_executions_paginated(
+        self,
+        status: str | None = None,
+        pipeline_id: str | None = None,
+        page: int = 1,
+        page_size: int = 12,
+    ) -> PaginatedExecutionsResponse:
+        runs = self.list_runs()
+        status_norm = (status or "all").strip().lower()
+        status_map = {
+            "passed": "COMPLETED",
+            "completed": "COMPLETED",
+            "failed": "FAILED",
+            "running": "RUNNING",
+            "paused": "PAUSED",
+        }
+        if status_norm != "all" and status_norm in status_map:
+            target_status = status_map[status_norm]
+            runs = [r for r in runs if r.status == target_status]
+        if pipeline_id and pipeline_id != "all":
+            runs = [r for r in runs if r.pipeline_id == pipeline_id]
+
+        total = len(runs)
+        safe_size = max(1, min(50, page_size))
+        total_pages = max(1, math.ceil(total / safe_size))
+        safe_page = max(1, min(page, total_pages))
+        start = (safe_page - 1) * safe_size
+        slice_runs = runs[start : start + safe_size]
+
+        items = [
+            ExecutionSummary(
+                id=r.id,
+                goal=r.goal,
+                pipeline_id=r.pipeline_id,
+                pipeline_name=r.pipeline_name,
+                status=r.status,
+                paused=r.paused,
+                nodes_total=len(r.nodes),
+                nodes_done=sum(1 for n in r.nodes if n.status == NodeStatus.DONE),
+                nodes_failed=sum(1 for n in r.nodes if n.status == NodeStatus.FAILED),
+                created_at=r.created_at,
+                updated_at=r.updated_at,
+            )
+            for r in slice_runs
+        ]
+        return PaginatedExecutionsResponse(
+            items=items,
+            total=total,
+            page=safe_page,
+            page_size=safe_size,
+            total_pages=total_pages,
+        )
+
+    def get_node_logs(self, run_id: str, node_id: str) -> dict:
+        node = self.get_node(run_id, node_id)
+        return {
+            "run_id": run_id,
+            "node_id": node.id,
+            "status": node.status,
+            "logs": node.logs,
+            "verification": [v.model_dump(mode="json") for v in node.verification],
+        }
 
     def get_run(self, run_id: str) -> DagRun:
         if run_id not in self._runs:
@@ -217,7 +289,7 @@ class DagEngine:
             by_id[f.id] = f
         node.gate_findings = list(by_id.values())
 
-        blocking_open = self._blocking_open_findings(node.gate_findings)
+        blocking_open = self._blocking_open_findings(node.gate_findings, node.repo)
         if blocking_open or not quality_gate_passed:
             node.regression_verified = False
             if node.retries + 1 > node.max_retries:
@@ -248,21 +320,27 @@ class DagEngine:
         self._persist_run(run)
         return run
 
-    def _blocking_open_findings(self, findings: list[GateFinding]) -> list[GateFinding]:
+    def _blocking_open_findings(
+        self, findings: list[GateFinding], repo: str | None = None
+    ) -> list[GateFinding]:
         gates = self.manifest.gates
+        repo_cfg = self.manifest.repos.get(repo or "")
+        sonar_enabled = repo_cfg.sonar.enabled if repo_cfg else gates.sonar.enabled
+        fortify_enabled = repo_cfg.fortify.enabled if repo_cfg else gates.fortify.enabled
+
         blocking: list[GateFinding] = []
         for f in findings:
             if f.status != "OPEN":
                 continue
             sev = f.severity.upper()
             tool = f.tool.lower()
-            if "sonar" in tool and gates.sonar.enabled:
+            if "sonar" in tool and gates.sonar.enabled and sonar_enabled:
                 if sev in {s.upper() for s in gates.sonar.failOnSeverities}:
                     blocking.append(f)
-            elif "fortify" in tool and gates.fortify.enabled:
+            elif "fortify" in tool and gates.fortify.enabled and fortify_enabled:
                 if sev in {s.upper() for s in gates.fortify.failOnSeverities}:
                     blocking.append(f)
-            elif gates.standards.enabled:
+            elif "sonar" not in tool and "fortify" not in tool and gates.standards.enabled:
                 if sev in {s.upper() for s in gates.standards.failOnSeverities}:
                     blocking.append(f)
         return blocking

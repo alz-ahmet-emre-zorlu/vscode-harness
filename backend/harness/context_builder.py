@@ -147,21 +147,44 @@ class HierarchicalContextBuilder:
                         f"- Entry Points: {', '.join(repo_cfg.entryPoints)}\n"
                         f"- Contract Files: {', '.join(repo_cfg.contractFiles)}\n"
                         f"- Verify Commands: {', '.join(repo_cfg.verifyCommands)}\n"
+                        + (f"- Dev URL: {repo_cfg.devUrl}\n" if repo_cfg.devUrl else "")
                         + (f"- Swagger Path: {repo_cfg.swaggerPath}\n" if repo_cfg.swaggerPath else "")
+                        + (
+                            f"- Extracted Meta: {repo_cfg.extractedMeta}\n"
+                            if repo_cfg.extractedMeta
+                            else ""
+                        )
                         + ("\n".join(lib_lines) + "\n" if lib_lines else "")
                     ),
                 )
             )
 
-        # Policy reminder for security & quality gates.
+        # Policy reminder for security & quality gates (respects per-repo enable/disable & scope).
         gates = self.manifest.gates
+        sonar_enabled = repo_cfg.sonar.enabled if repo_cfg else gates.sonar.enabled
+        fortify_enabled = repo_cfg.fortify.enabled if repo_cfg else gates.fortify.enabled
+        sonar_line = (
+            f"- Sonar ({repo_cfg.sonar.scope if repo_cfg else 'changed_files_only'}, max {repo_cfg.sonar.maxIssuesPerPass if repo_cfg else 10}/pass"
+            + (f", key={repo_cfg.sonar.projectKey}" if repo_cfg and repo_cfg.sonar.projectKey else "")
+            + (f", url={repo_cfg.sonar.url}" if repo_cfg and repo_cfg.sonar.url else "")
+            + f"): fix {', '.join(gates.sonar.failOnSeverities)} issues & pass Quality Gate; re-verify tests/flow after fixing."
+            if sonar_enabled
+            else "- Sonar: DISABLED for this repo (skip)."
+        )
+        fortify_line = (
+            f"- Fortify ({repo_cfg.fortify.scope if repo_cfg else 'changed_files_only'}, read-only MCP"
+            + (f", url={repo_cfg.fortify.url}" if repo_cfg and repo_cfg.fortify.url else "")
+            + f"): fix real {', '.join(gates.fortify.failOnSeverities)} vulnerabilities; if false positive, report rule_id, file/line, url, and rationale without attempting remote dismissal."
+            if fortify_enabled
+            else "- Fortify: DISABLED for this repo (skip)."
+        )
         sections.append(
             (
                 "gates_policy",
                 (
                     "## Mandatory Quality & Security Gates\n"
-                    f"- Sonar: fix {', '.join(gates.sonar.failOnSeverities)} issues & pass Quality Gate; re-verify tests/flow after fixing.\n"
-                    f"- Fortify (read-only MCP): fix real {', '.join(gates.fortify.failOnSeverities)} vulnerabilities; if false positive, report rule_id, file/line, url, and rationale without attempting remote dismissal.\n"
+                    f"{sonar_line}\n"
+                    f"{fortify_line}\n"
                     "- Auto-memory: include any reusable discovery in `learnedMemories`."
                 ),
             )

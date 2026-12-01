@@ -343,3 +343,92 @@ def test_project_profile_update_and_context_injection(tmp_settings: HarnessSetti
         assert "Banking compliance RAG assistant with LDAP SSO" in ctx["prompt_context"]
         assert "Never log PII in Langfuse traces" in ctx["prompt_context"]
         assert "strict-audit" in ctx["prompt_context"]
+
+
+def test_repo_critical_extraction_disabled_gates_pipelines_and_executions(
+    tmp_settings: HarnessSettings,
+) -> None:
+    # Create a Spring BFF repo with sonar-project.properties, application.yml, and .env.example.
+    bff_dir = tmp_settings.workspace_root / "bff-svc"
+    (bff_dir / "src" / "main" / "resources").mkdir(parents=True)
+    (bff_dir / "pom.xml").write_text("<project><artifactId>spring-boot</artifactId></project>", encoding="utf-8")
+    (bff_dir / "sonar-project.properties").write_text(
+        "sonar.projectKey=corp-bff\nsonar.host.url=https://sonar.corp.local\n",
+        encoding="utf-8",
+    )
+    (bff_dir / "src" / "main" / "resources" / "application.yml").write_text(
+        "server:\n  port: 8089\nspring:\n  application:\n    name: bff-router\n",
+        encoding="utf-8",
+    )
+    (bff_dir / ".env.example").write_text("LDAP_URL=ldap://localhost\nSECRET_TOKEN=changeme\n", encoding="utf-8")
+
+    discovered = discover_workspace_repos([str(bff_dir)], workspace_root=tmp_settings.workspace_root).repos[0]
+    assert discovered.config.devUrl == "http://localhost:8089"
+    assert discovered.config.sonar.projectKey == "corp-bff"
+    assert discovered.config.sonar.url == "https://sonar.corp.local"
+    assert discovered.config.extractedMeta["springAppName"] == "bff-router"
+    assert "LDAP_URL" in discovered.config.extractedMeta["envKeys"]
+    assert "changeme" not in discovered.config.extractedMeta["envKeys"]
+
+    app = create_app(settings=tmp_settings)
+    with TestClient(app) as client:
+        # Disable Sonar on core, verify Sonar MAJOR finding does NOT block core node.
+        upd = client.put(
+            "/api/manifest/repos/core",
+            json={
+                "devUrl": "http://localhost:5055",
+                "sonar": {"enabled": False, "url": "", "projectKey": "", "scope": "changed_files_only", "maxIssuesPerPass": 10},
+            },
+        )
+        assert upd.status_code == 200
+        assert upd.json()["repos"]["core"]["devUrl"] == "http://localhost:5055"
+
+        r1 = client.post(
+            "/api/runs",
+            json={
+                "goal": "Core change",
+                "pipeline_id": "full-stack-feature",
+                "pipeline_name": "Full-Stack Feature (Core -> BFF -> UI)",
+                "nodes": [{"id": "c1", "title": "Update Flask route", "repo": "core"}],
+            },
+        ).json()
+        g = client.post(
+            f"/api/runs/{r1['id']}/nodes/c1/gates",
+            json={
+                "quality_gate_passed": True,
+                "findings": [
+                    {
+                        "id": "s1",
+                        "repo": "core",
+                        "tool": "sonar",
+                        "severity": "MAJOR",
+                        "message": "Ignored because sonar disabled on core",
+                        "status": "OPEN",
+                    }
+                ],
+            },
+        )
+        assert g.status_code == 200
+        assert g.json()["nodes"][0]["status"] == "PENDING"
+        client.post(f"/api/runs/{r1['id']}/nodes/c1/status", json={"status": "DONE", "log": "On-demand log line"})
+
+        # Pipelines: create + pin + search
+        p_new = client.post(
+            "/api/pipelines",
+            json={"name": "Nightly BFF Check", "repos": ["bff"], "default_goal": "Check BFF", "tags": ["nightly"]},
+        ).json()
+        client.post(f"/api/pipelines/{p_new['id']}/pin")
+        pins = client.get("/api/pipelines?q=nightly").json()
+        assert len(pins) == 1 and pins[0]["pinned"] is True
+
+        # Create extra runs to test pagination + status filter + on-demand logs.
+        client.post(
+            "/api/runs",
+            json={"goal": "UI run", "pipeline_id": "ui-polish-browser", "nodes": [{"id": "u1", "title": "UI", "repo": "ui"}]},
+        )
+        ex_passed = client.get("/api/executions?status=passed&page=1&page_size=10").json()
+        assert ex_passed["total"] == 1
+        assert ex_passed["items"][0]["id"] == r1["id"]
+
+        logs = client.get(f"/api/runs/{r1['id']}/nodes/c1/logs").json()
+        assert any("On-demand log line" in line for line in logs["logs"])

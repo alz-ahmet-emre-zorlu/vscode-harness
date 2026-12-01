@@ -11,6 +11,7 @@ from .models import (
     DiscoveredRepo,
     DiscoveryResult,
     RepoConfig,
+    RepoToolConfig,
 )
 
 SKILL_CANDIDATES = (
@@ -108,6 +109,84 @@ def _inspect_python(root: Path) -> tuple[str, list[str], list[str], list[str]] |
     return " / ".join(parts), ["pytest"], libs, evidence
 
 
+def _extract_sonar_properties(root: Path) -> tuple[RepoToolConfig | None, list[str]]:
+    prop_file = root / "sonar-project.properties"
+    if not prop_file.is_file():
+        return None, []
+    props: dict[str, str] = {}
+    for line in prop_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        clean = line.strip()
+        if not clean or clean.startswith("#") or "=" not in clean:
+            continue
+        k, _, v = clean.partition("=")
+        props[k.strip()] = v.strip()
+    return (
+        RepoToolConfig(
+            enabled=True,
+            url=props.get("sonar.host.url", ""),
+            projectKey=props.get("sonar.projectKey", ""),
+            scope="changed_files_only",
+        ),
+        ["sonar-project.properties"],
+    )
+
+
+def _extract_spring_meta(root: Path) -> tuple[dict[str, str], str | None, str | None, list[str]]:
+    meta: dict[str, str] = {}
+    dev_url: str | None = None
+    swagger_path: str | None = None
+    ev: list[str] = []
+
+    for rel in (
+        "src/main/resources/application.yml",
+        "src/main/resources/application.yaml",
+        "src/main/resources/application.properties",
+    ):
+        p = root / rel
+        if not p.is_file():
+            continue
+        ev.append(rel)
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        port_match = re.search(r"(?:server\.port|port)\s*[:=]\s*(\d{2,5})", text)
+        if port_match:
+            port = port_match.group(1)
+            meta["serverPort"] = port
+            dev_url = f"http://localhost:{port}"
+        name_match = re.search(r"(?:spring\.application\.name|name)\s*[:=]\s*([A-Za-z0-9_.-]+)", text)
+        if name_match:
+            meta["springAppName"] = name_match.group(1)
+        sw_match = re.search(r"springdoc\.api-docs\.path\s*[:=]\s*(\S+)", text)
+        if sw_match:
+            swagger_path = sw_match.group(1)
+        break
+    return meta, dev_url, swagger_path, ev
+
+
+def _extract_angular_port(root: Path) -> tuple[str | None, list[str]]:
+    ang = root / "angular.json"
+    if not ang.is_file():
+        return None, []
+    text = ang.read_text(encoding="utf-8", errors="ignore")
+    m = re.search(r'"port"\s*:\s*(\d{2,5})', text)
+    port = m.group(1) if m else "4200"
+    return f"http://localhost:{port}", ["angular.json"]
+
+
+def _extract_env_keys(root: Path) -> list[str]:
+    keys: list[str] = []
+    for name in (".env.example", ".env.template"):
+        p = root / name
+        if not p.is_file():
+            continue
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            clean = line.strip()
+            if clean and not clean.startswith("#") and "=" in clean:
+                k = clean.partition("=")[0].strip()
+                if k and k not in keys:
+                    keys.append(k)
+    return keys[:25]
+
+
 def discover_repo(folder_path: Path, workspace_root: Path | None = None) -> DiscoveredRepo:
     root = folder_path.resolve()
     skills = _find_skills(root)
@@ -118,16 +197,28 @@ def discover_repo(folder_path: Path, workspace_root: Path | None = None) -> Disc
     verify_cmds: list[str] = []
     preferred_libs: list[str] = []
     suggested_key = re.sub(r"[^a-z0-9_-]+", "-", root.name.lower()).strip("-") or "repo"
+    dev_url: str | None = None
+    swagger_path: str | None = None
+    extracted_meta: dict[str, str] = {}
 
     pkg = root / "package.json"
     if pkg.is_file():
         stack, verify_cmds, preferred_libs, pkg_ev = _inspect_package_json(pkg)
         evidence.extend(pkg_ev)
+        ang_url, ang_ev = _extract_angular_port(root)
+        if ang_url:
+            dev_url = ang_url
+            evidence.extend(ang_ev)
         if "angular" in stack.lower() or "react" in stack.lower() or "vue" in stack.lower():
             suggested_key = "ui"
     elif (java_info := _inspect_java(root)) is not None:
         stack, verify_cmds, preferred_libs, j_ev = java_info
         evidence.extend(j_ev)
+        sp_meta, sp_url, sp_swagger, sp_ev = _extract_spring_meta(root)
+        extracted_meta.update(sp_meta)
+        dev_url = sp_url or dev_url
+        swagger_path = sp_swagger or swagger_path
+        evidence.extend(sp_ev)
         if "spring" in stack.lower() or "bff" in agents_hint:
             suggested_key = "bff"
     elif (py_info := _inspect_python(root)) is not None:
@@ -135,6 +226,13 @@ def discover_repo(folder_path: Path, workspace_root: Path | None = None) -> Disc
         evidence.extend(py_ev)
         if "core" in agents_hint or "flask" in stack.lower() or "langgraph" in stack.lower():
             suggested_key = "core"
+
+    sonar_cfg, sonar_ev = _extract_sonar_properties(root)
+    evidence.extend(sonar_ev)
+    env_keys = _extract_env_keys(root)
+    if env_keys:
+        extracted_meta["envKeys"] = ", ".join(env_keys)
+        evidence.append(".env.example")
 
     # Allow AGENTS.md explicit role hints to refine suggested_key.
     for role in ("ui", "bff", "core"):
@@ -156,6 +254,10 @@ def discover_repo(folder_path: Path, workspace_root: Path | None = None) -> Disc
         skills=skills,
         companyLibraries=CompanyLibraryPolicy(preferred=preferred_libs),
         verifyCommands=verify_cmds,
+        devUrl=dev_url,
+        swaggerPath=swagger_path,
+        sonar=sonar_cfg or RepoToolConfig(enabled=sonar_cfg is not None),
+        extractedMeta=extracted_meta,
     )
     return DiscoveredRepo(suggested_key=suggested_key, config=cfg, evidence=evidence)
 

@@ -14,10 +14,14 @@ import {
 import type {
   DagNode,
   DagRun,
+  ExecutionSummary,
   FalsePositiveReportItem,
   Manifest,
   MemoryEntry,
   MemoryScope,
+  PaginatedExecutionsResponse,
+  PipelineDefinition,
+  RepoToolConfig,
 } from "./types";
 
 declare global {
@@ -155,7 +159,7 @@ function computeDagPositions(nodes: DagNode[]): Record<string, { x: number; y: n
 
 export function App() {
   const apiBase = useMemo(() => resolveApiBase(), []);
-  const [layer, setLayer] = useState<"execution" | "architecture">("execution");
+  const [layer, setLayer] = useState<"execution" | "architecture" | "pipelines" | "executions">("execution");
   const [drawerTab, setDrawerTab] = useState<"inspector" | "fp" | "memory" | "project">("inspector");
   const [manifest, setManifest] = useState<Manifest | null>(null);
   const [runs, setRuns] = useState<DagRun[]>([]);
@@ -170,6 +174,29 @@ export function App() {
   const [newTaskGoal, setNewTaskGoal] = useState("");
   const [taskNotice, setTaskNotice] = useState("");
   const [overridePrompt, setOverridePrompt] = useState("");
+  const [onDemandLogs, setOnDemandLogs] = useState<string[] | null>(null);
+
+  const [pipelines, setPipelines] = useState<PipelineDefinition[]>([]);
+  const [pipelineSearch, setPipelineSearch] = useState("");
+  const [newPipeName, setNewPipeName] = useState("");
+  const [newPipeGoal, setNewPipeGoal] = useState("");
+
+  const [executions, setExecutions] = useState<PaginatedExecutionsResponse>({
+    items: [],
+    total: 0,
+    page: 1,
+    page_size: 10,
+    total_pages: 1,
+  });
+  const [execStatus, setExecStatus] = useState("all");
+  const [execPipelineId, setExecPipelineId] = useState("all");
+  const [execPage, setExecPage] = useState(1);
+  const [execPageSize, setExecPageSize] = useState(10);
+
+  const [repoEdits, setRepoEdits] = useState<
+    Record<string, { devUrl: string; sonar: RepoToolConfig; fortify: RepoToolConfig }>
+  >({});
+  const [repoNotice, setRepoNotice] = useState("");
 
   const [projName, setProjName] = useState("");
   const [projType, setProjType] = useState("enterprise-ai-platform");
@@ -232,6 +259,37 @@ export function App() {
     if (res.ok) setFalsePositives(await res.json());
   }, [apiBase, fpRepo, fpTool, fpType, fpSearch]);
 
+  const fetchPipelines = useCallback(
+    async (q = pipelineSearch) => {
+      const qs = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : "";
+      const res = await fetch(`${apiBase}/api/pipelines${qs}`);
+      if (res.ok) setPipelines(await res.json());
+    },
+    [apiBase, pipelineSearch]
+  );
+
+  const fetchExecutions = useCallback(async () => {
+    const params = new URLSearchParams({
+      status: execStatus,
+      page: String(execPage),
+      page_size: String(execPageSize),
+    });
+    if (execPipelineId !== "all") params.set("pipeline_id", execPipelineId);
+    const res = await fetch(`${apiBase}/api/executions?${params.toString()}`);
+    if (res.ok) setExecutions(await res.json());
+  }, [apiBase, execPage, execPageSize, execPipelineId, execStatus]);
+
+  const fetchNodeLogs = useCallback(
+    async (runId: string, nodeId: string) => {
+      const res = await fetch(`${apiBase}/api/runs/${runId}/nodes/${nodeId}/logs`);
+      if (res.ok) {
+        const data = await res.json();
+        setOnDemandLogs(data.logs ?? []);
+      }
+    },
+    [apiBase]
+  );
+
   useEffect(() => {
     (async () => {
       try {
@@ -260,7 +318,40 @@ export function App() {
     setProjBizDesc(manifest.project.businessDescription ?? "");
     setProjTagsText((manifest.project.tags ?? []).join(", "));
     setProjCustom(manifest.project.customInstructions ?? "");
+
+    const nextRepoEdits: Record<
+      string,
+      { devUrl: string; sonar: RepoToolConfig; fortify: RepoToolConfig }
+    > = {};
+    for (const [k, cfg] of Object.entries(manifest.repos ?? {})) {
+      nextRepoEdits[k] = {
+        devUrl: cfg.devUrl ?? "",
+        sonar: cfg.sonar ?? {
+          enabled: true,
+          url: "",
+          projectKey: "",
+          scope: "changed_files_only",
+          maxIssuesPerPass: 10,
+        },
+        fortify: cfg.fortify ?? {
+          enabled: true,
+          url: "",
+          projectKey: "",
+          scope: "changed_files_only",
+          maxIssuesPerPass: 10,
+        },
+      };
+    }
+    setRepoEdits(nextRepoEdits);
   }, [manifest]);
+
+  useEffect(() => {
+    fetchPipelines(pipelineSearch).catch(() => {});
+  }, [fetchPipelines, pipelineSearch]);
+
+  useEffect(() => {
+    fetchExecutions().catch(() => {});
+  }, [fetchExecutions, runs]);
 
   useEffect(() => {
     fetchMemories(memoryScope).catch(() => {});
@@ -423,6 +514,97 @@ export function App() {
     }
   }
 
+  async function createPipeline() {
+    if (!newPipeName.trim()) return;
+    const res = await fetch(`${apiBase}/api/pipelines`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: newPipeName.trim(),
+        default_goal: newPipeGoal.trim() || newPipeName.trim(),
+        repos: repoKeys,
+        tags: ["custom"],
+        pinned: false,
+      }),
+    });
+    if (res.ok) {
+      setNewPipeName("");
+      setNewPipeGoal("");
+      fetchPipelines(pipelineSearch).catch(() => {});
+    }
+  }
+
+  async function togglePinPipeline(id: string) {
+    const res = await fetch(`${apiBase}/api/pipelines/${id}/pin`, { method: "POST" });
+    if (res.ok) {
+      fetchPipelines(pipelineSearch).catch(() => {});
+    }
+  }
+
+  async function openPipelineLatest(p: PipelineDefinition) {
+    const match = runs.find((r) => r.pipeline_id === p.id);
+    if (match) {
+      setSelectedRunId(match.id);
+      setLayer("execution");
+      setDrawerTab("inspector");
+      return;
+    }
+    if (p.default_goal) {
+      await fetch(`${apiBase}/api/tasks/queue`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ goal: p.default_goal, source: "ui" }),
+      });
+      setTaskNotice(`Queued pipeline "${p.name}" to VS Code`);
+      setTimeout(() => setTaskNotice(""), 3000);
+    }
+  }
+
+  async function openExecution(exec: ExecutionSummary) {
+    setSelectedRunId(exec.id);
+    const res = await fetch(`${apiBase}/api/runs/${exec.id}`);
+    if (res.ok) {
+      const full: DagRun = await res.json();
+      setRuns((prev) => {
+        const idx = prev.findIndex((r) => r.id === full.id);
+        if (idx === -1) return [full, ...prev];
+        const copy = [...prev];
+        copy[idx] = full;
+        return copy;
+      });
+      if (full.nodes[0]) {
+        setSelectedNodeId(full.nodes[0].id);
+        fetchNodeLogs(full.id, full.nodes[0].id).catch(() => {});
+      }
+    }
+    setLayer("execution");
+    setDrawerTab("inspector");
+  }
+
+  async function saveRepoSettings(repoKey: string) {
+    const edit = repoEdits[repoKey];
+    if (!edit) return;
+    const res = await fetch(`${apiBase}/api/manifest/repos/${repoKey}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(edit),
+    });
+    if (res.ok) {
+      setManifest(await res.json());
+      setRepoNotice(`Saved ${repoKey}`);
+      setTimeout(() => setRepoNotice(""), 2500);
+    }
+  }
+
+  async function extractRepoCriticalInfo() {
+    const res = await fetch(`${apiBase}/api/manifest/repos/extract`, { method: "POST" });
+    if (res.ok) {
+      setManifest(await res.json());
+      setRepoNotice("Extracted repo configs");
+      setTimeout(() => setRepoNotice(""), 2500);
+    }
+  }
+
   async function saveProjectProfile() {
     const tags = projTagsText
       .split(",")
@@ -519,6 +701,18 @@ export function App() {
           >
             Architecture
           </button>
+          <button
+            className={layer === "pipelines" ? "active" : ""}
+            onClick={() => setLayer("pipelines")}
+          >
+            Pipelines ({pipelines.length})
+          </button>
+          <button
+            className={layer === "executions" ? "active" : ""}
+            onClick={() => setLayer("executions")}
+          >
+            Executions ({executions.total})
+          </button>
           {activeRun && (
             <button onClick={togglePause}>
               {activeRun.paused ? "Resume" : "Pause"}
@@ -566,23 +760,190 @@ export function App() {
 
       <div className="main">
         <div className="canvas-wrap">
-          <ReactFlow
-            colorMode="dark"
-            nodes={flowNodes}
-            edges={flowEdges}
-            nodeTypes={nodeTypes}
-            fitView
-            onNodeClick={(_e, node) => {
-              if (layer === "execution") {
-                setSelectedNodeId(node.id);
-                setDrawerTab("inspector");
-              }
-            }}
-          >
-            <Background />
-            <Controls />
-            <MiniMap pannable zoomable />
-          </ReactFlow>
+          {layer === "pipelines" ? (
+            <div className="pane-scroll">
+              <div className="row" style={{ justifyContent: "space-between" }}>
+                <input
+                  style={{ minWidth: 280 }}
+                  placeholder="Search pipelines by name, repo, or tag..."
+                  value={pipelineSearch}
+                  onChange={(e) => setPipelineSearch(e.target.value)}
+                />
+                <div className="row">
+                  <input
+                    placeholder="New pipeline name..."
+                    value={newPipeName}
+                    onChange={(e) => setNewPipeName(e.target.value)}
+                  />
+                  <input
+                    placeholder="Default goal..."
+                    value={newPipeGoal}
+                    onChange={(e) => setNewPipeGoal(e.target.value)}
+                  />
+                  <button onClick={createPipeline}>Create Pipeline</button>
+                </div>
+              </div>
+
+              <div className="grid-cards">
+                {pipelines.map((p) => (
+                  <div
+                    key={p.id}
+                    className="card col pipeline-card"
+                    onClick={() => openPipelineLatest(p)}
+                  >
+                    <div className="node-meta">
+                      <span>{p.repos.join(" -> ") || "workspace"}</span>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          togglePinPipeline(p.id);
+                        }}
+                        title="Pin favorite to top"
+                      >
+                        {p.pinned ? "📌 Pinned" : "Pin"}
+                      </button>
+                    </div>
+                    <strong>{p.name}</strong>
+                    <span className="node-sub">{p.description || p.default_goal}</span>
+                    <div className="row">
+                      {p.tags.map((t) => (
+                        <span key={t} className="pill">
+                          {t}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : layer === "executions" ? (
+            <div className="pane-scroll">
+              <div className="row" style={{ justifyContent: "space-between" }}>
+                <div className="row">
+                  <select
+                    value={execStatus}
+                    onChange={(e) => {
+                      setExecStatus(e.target.value);
+                      setExecPage(1);
+                    }}
+                  >
+                    <option value="all">Status: All</option>
+                    <option value="passed">Passed</option>
+                    <option value="failed">Failed</option>
+                    <option value="running">Running</option>
+                    <option value="paused">Paused</option>
+                  </select>
+                  <select
+                    value={execPipelineId}
+                    onChange={(e) => {
+                      setExecPipelineId(e.target.value);
+                      setExecPage(1);
+                    }}
+                  >
+                    <option value="all">Pipeline: All</option>
+                    {pipelines.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={execPageSize}
+                    onChange={(e) => {
+                      setExecPageSize(Number(e.target.value));
+                      setExecPage(1);
+                    }}
+                  >
+                    <option value={10}>10 / page</option>
+                    <option value={15}>15 / page</option>
+                  </select>
+                </div>
+
+                <div className="row">
+                  <button
+                    disabled={execPage <= 1}
+                    onClick={() => setExecPage((p) => Math.max(1, p - 1))}
+                  >
+                    Prev
+                  </button>
+                  <span className="pill">
+                    Page {executions.page} / {executions.total_pages} ({executions.total} total)
+                  </span>
+                  <button
+                    disabled={execPage >= executions.total_pages}
+                    onClick={() => setExecPage((p) => p + 1)}
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+
+              <table className="exec-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Pipeline</th>
+                    <th>Goal</th>
+                    <th>Status</th>
+                    <th>Nodes</th>
+                    <th>Updated</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {executions.items.length === 0 ? (
+                    <tr>
+                      <td colSpan={6}>No executions match the current filter.</td>
+                    </tr>
+                  ) : (
+                    executions.items.map((ex) => (
+                      <tr
+                        key={ex.id}
+                        className="clickable"
+                        onClick={() => openExecution(ex)}
+                      >
+                        <td>
+                          <code>{ex.id}</code>
+                        </td>
+                        <td>{ex.pipeline_name || ex.pipeline_id || "-"}</td>
+                        <td>{ex.goal}</td>
+                        <td>
+                          <span className={`badge ${ex.status}`}>{ex.status}</span>
+                        </td>
+                        <td>
+                          {ex.nodes_done}/{ex.nodes_total}
+                        </td>
+                        <td className="node-sub">
+                          {new Date(ex.updated_at).toLocaleString()}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <ReactFlow
+              colorMode="dark"
+              nodes={flowNodes}
+              edges={flowEdges}
+              nodeTypes={nodeTypes}
+              fitView
+              onNodeClick={(_e, node) => {
+                if (layer === "execution") {
+                  setSelectedNodeId(node.id);
+                  setOnDemandLogs(null);
+                  if (activeRun) {
+                    fetchNodeLogs(activeRun.id, node.id).catch(() => {});
+                  }
+                  setDrawerTab("inspector");
+                }
+              }}
+            >
+              <Background />
+              <Controls />
+              <MiniMap pannable zoomable />
+            </ReactFlow>
+          )}
         </div>
 
         <aside className="drawer">
@@ -679,11 +1040,18 @@ export function App() {
                 )}
 
                 <div>
-                  <h4 className="section-title">Logs</h4>
+                  <div className="row" style={{ justifyContent: "space-between" }}>
+                    <h4 className="section-title">Logs (On-Demand)</h4>
+                    {activeRun && (
+                      <button onClick={() => fetchNodeLogs(activeRun.id, selectedNode.id)}>
+                        Load Logs
+                      </button>
+                    )}
+                  </div>
                   <div className="card">
                     <pre className="log-box">
-                      {selectedNode.logs.length > 0
-                        ? selectedNode.logs.join("\n")
+                      {(onDemandLogs ?? selectedNode.logs).length > 0
+                        ? (onDemandLogs ?? selectedNode.logs).join("\n")
                         : "No logs yet."}
                     </pre>
                   </div>
@@ -907,6 +1275,143 @@ export function App() {
                     <button onClick={saveProjectProfile}>Save Project Profile</button>
                     {projNotice && <span className="pill ok">{projNotice}</span>}
                   </div>
+                </div>
+              </div>
+
+              <div>
+                <div className="row" style={{ justifyContent: "space-between" }}>
+                  <h4 className="section-title">Per-Repo URLs, Sonar &amp; Fortify</h4>
+                  <button onClick={extractRepoCriticalInfo}>Auto-Extract Info</button>
+                </div>
+                {repoNotice && <div className="pill ok">{repoNotice}</div>}
+                <div className="col">
+                  {Object.entries(repoEdits).map(([repoKey, edit]) => (
+                    <div key={repoKey} className="card col">
+                      <div className="node-meta">
+                        <strong>{repoKey.toUpperCase()}</strong>
+                        <span>{manifest?.repos[repoKey]?.stack}</span>
+                      </div>
+                      <label className="node-sub">Localhost / Dev URL</label>
+                      <input
+                        value={edit.devUrl}
+                        placeholder="http://localhost:8080"
+                        onChange={(e) =>
+                          setRepoEdits((prev) => ({
+                            ...prev,
+                            [repoKey]: { ...edit, devUrl: e.target.value },
+                          }))
+                        }
+                      />
+
+                      <div className="row">
+                        <label className="row">
+                          <input
+                            type="checkbox"
+                            checked={edit.sonar.enabled}
+                            onChange={(e) =>
+                              setRepoEdits((prev) => ({
+                                ...prev,
+                                [repoKey]: {
+                                  ...edit,
+                                  sonar: { ...edit.sonar, enabled: e.target.checked },
+                                },
+                              }))
+                            }
+                          />
+                          Sonar
+                        </label>
+                        <select
+                          value={edit.sonar.scope}
+                          onChange={(e) =>
+                            setRepoEdits((prev) => ({
+                              ...prev,
+                              [repoKey]: {
+                                ...edit,
+                                sonar: {
+                                  ...edit.sonar,
+                                  scope: e.target.value as "changed_files_only" | "full_repo",
+                                },
+                              },
+                            }))
+                          }
+                        >
+                          <option value="changed_files_only">changed_files_only</option>
+                          <option value="full_repo">full_repo</option>
+                        </select>
+                      </div>
+                      {edit.sonar.enabled && (
+                        <input
+                          value={edit.sonar.url}
+                          placeholder="Sonar URL (e.g. https://sonar.internal)"
+                          onChange={(e) =>
+                            setRepoEdits((prev) => ({
+                              ...prev,
+                              [repoKey]: {
+                                ...edit,
+                                sonar: { ...edit.sonar, url: e.target.value },
+                              },
+                            }))
+                          }
+                        />
+                      )}
+
+                      <div className="row">
+                        <label className="row">
+                          <input
+                            type="checkbox"
+                            checked={edit.fortify.enabled}
+                            onChange={(e) =>
+                              setRepoEdits((prev) => ({
+                                ...prev,
+                                [repoKey]: {
+                                  ...edit,
+                                  fortify: { ...edit.fortify, enabled: e.target.checked },
+                                },
+                              }))
+                            }
+                          />
+                          Fortify
+                        </label>
+                        <select
+                          value={edit.fortify.scope}
+                          onChange={(e) =>
+                            setRepoEdits((prev) => ({
+                              ...prev,
+                              [repoKey]: {
+                                ...edit,
+                                fortify: {
+                                  ...edit.fortify,
+                                  scope: e.target.value as "changed_files_only" | "full_repo",
+                                },
+                              },
+                            }))
+                          }
+                        >
+                          <option value="changed_files_only">changed_files_only</option>
+                          <option value="full_repo">full_repo</option>
+                        </select>
+                      </div>
+                      {edit.fortify.enabled && (
+                        <input
+                          value={edit.fortify.url}
+                          placeholder="Fortify URL (e.g. https://fortify.internal)"
+                          onChange={(e) =>
+                            setRepoEdits((prev) => ({
+                              ...prev,
+                              [repoKey]: {
+                                ...edit,
+                                fortify: { ...edit.fortify, url: e.target.value },
+                              },
+                            }))
+                          }
+                        />
+                      )}
+
+                      <button onClick={() => saveRepoSettings(repoKey)}>
+                        Save {repoKey} Settings
+                      </button>
+                    </div>
+                  ))}
                 </div>
               </div>
             </>

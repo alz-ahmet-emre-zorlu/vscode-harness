@@ -22,6 +22,7 @@ from .models import (
     ContextBuildRequest,
     ContextBuildResponse,
     CreateMemoryRequest,
+    CreatePipelineRequest,
     CreateRunRequest,
     DagRun,
     DiscoverRequest,
@@ -31,12 +32,16 @@ from .models import (
     MemoryScope,
     NodeStatusUpdate,
     OverrideRequest,
+    PaginatedExecutionsResponse,
+    PipelineDefinition,
     TaskQueueItem,
     TaskQueueRequest,
     UpdateProjectProfileRequest,
+    UpdateRepoSettingsRequest,
     VerifyNodeRequest,
 )
-from .repo_discovery import discover_workspace_repos
+from .pipelines import PipelineStore
+from .repo_discovery import discover_repo, discover_workspace_repos
 from .verifier import Verifier
 
 
@@ -74,6 +79,7 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         neo4j_password=cfg.neo4j_password,
     )
     engine = DagEngine(manifest=manifest, state_dir=cfg.state_dir)
+    pipeline_store = PipelineStore(file_path=cfg.state_dir / "pipelines.json")
     context_builder = HierarchicalContextBuilder(
         manifest=manifest, memory_store=memory_store, workspace_root=cfg.workspace_root
     )
@@ -144,6 +150,95 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         dumped = manifest.model_dump(by_alias=True)
         await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
         return dumped
+
+    @app.put("/api/manifest/repos/{repo_key}")
+    async def update_repo_settings(
+        repo_key: str, req: UpdateRepoSettingsRequest
+    ) -> dict[str, Any]:
+        if repo_key not in manifest.repos:
+            raise HTTPException(status_code=404, detail=f"Repo not found: {repo_key}")
+        target = manifest.repos[repo_key]
+        if req.devUrl is not None:
+            target.devUrl = req.devUrl
+        if req.verifyCommands is not None:
+            target.verifyCommands = req.verifyCommands
+        if req.sonar is not None:
+            target.sonar = req.sonar
+        if req.fortify is not None:
+            target.fortify = req.fortify
+        cfg.manifest_path.write_text(
+            json.dumps(manifest.model_dump(by_alias=True), indent=2),
+            encoding="utf-8",
+        )
+        refresh_manifest_dependents()
+        dumped = manifest.model_dump(by_alias=True)
+        await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
+        return dumped
+
+    @app.post("/api/manifest/repos/extract")
+    async def extract_manifest_repos_metadata() -> dict[str, Any]:
+        for repo_key, repo_cfg in manifest.repos.items():
+            repo_dir = verifier.resolve_repo_dir(repo_key)
+            if not repo_dir.exists():
+                continue
+            discovered = discover_repo(repo_dir, workspace_root=cfg.workspace_root).config
+            if not repo_cfg.devUrl and discovered.devUrl:
+                repo_cfg.devUrl = discovered.devUrl
+            if not repo_cfg.swaggerPath and discovered.swaggerPath:
+                repo_cfg.swaggerPath = discovered.swaggerPath
+            if not repo_cfg.sonar.url and discovered.sonar.url:
+                repo_cfg.sonar.url = discovered.sonar.url
+            if not repo_cfg.sonar.projectKey and discovered.sonar.projectKey:
+                repo_cfg.sonar.projectKey = discovered.sonar.projectKey
+            if discovered.extractedMeta:
+                repo_cfg.extractedMeta.update(discovered.extractedMeta)
+        cfg.manifest_path.write_text(
+            json.dumps(manifest.model_dump(by_alias=True), indent=2),
+            encoding="utf-8",
+        )
+        refresh_manifest_dependents()
+        dumped = manifest.model_dump(by_alias=True)
+        await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
+        return dumped
+
+    @app.get("/api/pipelines", response_model=list[PipelineDefinition])
+    def list_pipelines(q: str | None = Query(default=None)) -> list[PipelineDefinition]:
+        return pipeline_store.list(q=q)
+
+    @app.post("/api/pipelines", response_model=PipelineDefinition)
+    def create_pipeline(req: CreatePipelineRequest) -> PipelineDefinition:
+        return pipeline_store.create(req)
+
+    @app.post("/api/pipelines/{pipeline_id}/pin", response_model=PipelineDefinition)
+    def pin_pipeline(pipeline_id: str) -> PipelineDefinition:
+        try:
+            return pipeline_store.toggle_pin(pipeline_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/pipelines/{pipeline_id}")
+    def delete_pipeline(pipeline_id: str) -> dict[str, bool]:
+        if not pipeline_store.delete(pipeline_id):
+            raise HTTPException(status_code=404, detail="Pipeline not found")
+        return {"deleted": True}
+
+    @app.get("/api/executions", response_model=PaginatedExecutionsResponse)
+    def list_executions(
+        status: str = Query(default="all"),
+        pipeline_id: str | None = Query(default=None),
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=12, ge=1, le=50),
+    ) -> PaginatedExecutionsResponse:
+        return engine.list_executions_paginated(
+            status=status, pipeline_id=pipeline_id, page=page, page_size=page_size
+        )
+
+    @app.get("/api/runs/{run_id}/nodes/{node_id}/logs")
+    def get_node_logs(run_id: str, node_id: str) -> dict[str, Any]:
+        try:
+            return engine.get_node_logs(run_id, node_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/manifest/discover", response_model=DiscoveryResult)
     def discover_manifest_repos(req: DiscoverRequest) -> DiscoveryResult:

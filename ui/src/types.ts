@@ -87,6 +87,8 @@ export interface DagEdge {
 export interface DagRun {
   id: string;
   goal: string;
+  pipeline_id?: string | null;
+  pipeline_name?: string;
   status: "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED";
   paused: boolean;
   nodes: DagNode[];
@@ -104,6 +106,47 @@ export interface MemoryEntry {
   source: "manual" | "auto";
   synced_to_neo4j: boolean;
   created_at: string;
+}
+
+export interface RepoToolConfig {
+  enabled: boolean;
+  url: string;
+  projectKey: string;
+  scope: "changed_files_only" | "full_repo";
+  maxIssuesPerPass: number;
+}
+
+export interface PipelineDefinition {
+  id: string;
+  name: string;
+  description: string;
+  repos: string[];
+  default_goal: string;
+  tags: string[];
+  pinned: boolean;
+  created_at: string;
+}
+
+export interface ExecutionSummary {
+  id: string;
+  goal: string;
+  pipeline_id?: string | null;
+  pipeline_name: string;
+  status: "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED";
+  paused: boolean;
+  nodes_total: number;
+  nodes_done: number;
+  nodes_failed: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PaginatedExecutionsResponse {
+  items: ExecutionSummary[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
 }
 
 export interface Manifest {
@@ -132,6 +175,9 @@ export interface Manifest {
       devUrl?: string;
       routes?: string[];
       swaggerPath?: string;
+      sonar?: RepoToolConfig;
+      fortify?: RepoToolConfig;
+      extractedMeta?: Record<string, string>;
     }
   >;
   databases: Record<

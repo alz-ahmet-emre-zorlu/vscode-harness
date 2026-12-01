@@ -252,6 +252,80 @@ button.active {
   color: #fcd34d;
 }
 
+.badge.COMPLETED {
+  background: rgba(34, 197, 94, 0.2);
+  color: #86efac;
+}
+
+.badge.FAILED {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+}
+
+.badge.RUNNING {
+  background: rgba(56, 189, 248, 0.2);
+  color: #7dd3fc;
+}
+
+.badge.PAUSED {
+  background: rgba(148, 163, 184, 0.2);
+  color: #cbd5e1;
+}
+
+.pane-scroll {
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  padding: 18px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.grid-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: 12px;
+}
+
+.pipeline-card {
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+
+.pipeline-card:hover {
+  border-color: var(--accent);
+}
+
+table.exec-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+table.exec-table th,
+table.exec-table td {
+  text-align: left;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+table.exec-table th {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  background: var(--surface);
+}
+
+table.exec-table tr.clickable:hover {
+  background: rgba(56, 189, 248, 0.08);
+  cursor: pointer;
+}
+
 a.link {
   color: var(--accent);
   text-decoration: none;
