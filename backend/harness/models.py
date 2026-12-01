@@ -407,3 +407,19 @@ class HistoryImportResponse(BaseModel):
     pipelines_created: int
     memory_ids: list[str] = Field(default_factory=list)
     pipeline_ids: list[str] = Field(default_factory=list)
+
+
+class DiscoveredToolStatus(BaseModel):
+    name: str
+    category: str = "other"
+    description: str = ""
+
+
+class VsCodeHeartbeatRequest(BaseModel):
+    extension_version: str = "0.2.0"
+    copilot_model: str = ""
+    max_concurrent_requests: int = 1
+    input_token_soft_cap: int = 160_000
+    workspace_folders: list[str] = Field(default_factory=list)
+    discovered_tools: list[DiscoveredToolStatus] = Field(default_factory=list)
+    updated_at: str = Field(default_factory=utc_now_iso)

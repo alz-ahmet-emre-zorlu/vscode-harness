@@ -14,6 +14,7 @@ import {
 import type {
   DagNode,
   DagRun,
+  DiagnosticsReport,
   ExecutionSummary,
   FalsePositiveReportItem,
   Manifest,
@@ -159,7 +160,7 @@ function computeDagPositions(nodes: DagNode[]): Record<string, { x: number; y: n
 
 export function App() {
   const apiBase = useMemo(() => resolveApiBase(), []);
-  const [layer, setLayer] = useState<"execution" | "architecture" | "pipelines" | "executions">("execution");
+  const [layer, setLayer] = useState<"execution" | "architecture" | "pipelines" | "executions" | "diagnostics">("execution");
   const [drawerTab, setDrawerTab] = useState<"inspector" | "fp" | "memory" | "project">("inspector");
   const [manifest, setManifest] = useState<Manifest | null>(null);
   const [runs, setRuns] = useState<DagRun[]>([]);
@@ -199,6 +200,7 @@ export function App() {
     Record<string, { devUrl: string; sonar: RepoToolConfig; fortify: RepoToolConfig }>
   >({});
   const [repoNotice, setRepoNotice] = useState("");
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsReport | null>(null);
 
   const [projName, setProjName] = useState("");
   const [projType, setProjType] = useState("enterprise-ai-platform");
@@ -292,6 +294,11 @@ export function App() {
     [apiBase]
   );
 
+  const fetchDiagnostics = useCallback(async () => {
+    const res = await fetch(`${apiBase}/api/diagnostics`);
+    if (res.ok) setDiagnostics(await res.json());
+  }, [apiBase]);
+
   useEffect(() => {
     (async () => {
       try {
@@ -364,6 +371,10 @@ export function App() {
   }, [fetchFalsePositives, runs]);
 
   useEffect(() => {
+    fetchDiagnostics().catch(() => {});
+  }, [fetchDiagnostics, manifest]);
+
+  useEffect(() => {
     const ws = new WebSocket(resolveWsUrl(apiBase));
     ws.onopen = () => setWsConnected(true);
     ws.onclose = () => setWsConnected(false);
@@ -385,6 +396,8 @@ export function App() {
           fetchHealth().catch(() => {});
         } else if (msg.type === "MANIFEST_UPDATE") {
           setManifest(msg.payload);
+        } else if (msg.type === "DIAGNOSTICS_UPDATE") {
+          fetchDiagnostics().catch(() => {});
         }
       } catch {
         // Ignore malformed events.
@@ -761,6 +774,15 @@ export function App() {
           >
             Executions ({executions.total})
           </button>
+          <button
+            className={layer === "diagnostics" ? "active" : ""}
+            onClick={() => {
+              setLayer("diagnostics");
+              fetchDiagnostics().catch(() => {});
+            }}
+          >
+            Diagnostics
+          </button>
           {activeRun && (
             <button onClick={togglePause}>
               {activeRun.paused ? "Resume" : "Pause"}
@@ -993,6 +1015,168 @@ export function App() {
                   )}
                 </tbody>
               </table>
+            </div>
+          ) : layer === "diagnostics" ? (
+            <div className="pane-scroll">
+              <div className="row" style={{ justifyContent: "space-between" }}>
+                <strong>Environment, MCP, Neo4j &amp; Skills Diagnostics</strong>
+                <button onClick={() => fetchDiagnostics()}>Refresh Diagnostics</button>
+              </div>
+
+              {diagnostics ? (
+                <>
+                  <div className="grid-cards">
+                    <div className="card col">
+                      <div className="node-meta">
+                        <span>Backend</span>
+                        <span className="badge FIXED">{diagnostics.backend.status}</span>
+                      </div>
+                      <strong>FastAPI v{diagnostics.backend.version}</strong>
+                      <span className="node-sub">{diagnostics.backend.manifest_path}</span>
+                    </div>
+
+                    <div className="card col">
+                      <div className="node-meta">
+                        <span>Neo4j Memory</span>
+                        <span
+                          className={`badge ${
+                            diagnostics.neo4j.mode === "neo4j" ? "FIXED" : "FALSE_POSITIVE"
+                          }`}
+                        >
+                          {diagnostics.neo4j.mode}
+                        </span>
+                      </div>
+                      <strong>
+                        {diagnostics.neo4j.configured ? "Configured" : "Not configured (JSON mode)"}
+                      </strong>
+                      <span className="node-sub">
+                        Pending sync: {diagnostics.neo4j.pending_sync}
+                      </span>
+                    </div>
+
+                    <div className="card col">
+                      <div className="node-meta">
+                        <span>Playwright Browser</span>
+                        <span
+                          className={`badge ${
+                            diagnostics.playwright.installed ? "FIXED" : "FALSE_POSITIVE"
+                          }`}
+                        >
+                          {diagnostics.playwright.installed ? "INSTALLED" : "MISSING"}
+                        </span>
+                      </div>
+                      <strong>
+                        {diagnostics.playwright.installed
+                          ? "Headless Chromium inspection ready"
+                          : "Install .[browser] extra for UI checks"}
+                      </strong>
+                    </div>
+
+                    <div className="card col">
+                      <div className="node-meta">
+                        <span>VS Code Extension</span>
+                        <span
+                          className={`badge ${
+                            diagnostics.vscode.connected ? "FIXED" : "OPEN"
+                          }`}
+                        >
+                          {diagnostics.vscode.connected ? "CONNECTED" : "WAITING"}
+                        </span>
+                      </div>
+                      <strong>
+                        Model: {diagnostics.vscode.heartbeat?.copilot_model || "Not reported yet"}
+                      </strong>
+                      <span className="node-sub">
+                        Concurrency cap: {diagnostics.vscode.heartbeat?.max_concurrent_requests ?? "-"}{" "}
+                        · Soft cap: {diagnostics.vscode.heartbeat?.input_token_soft_cap ?? "-"}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="card col">
+                    <h4 className="section-title">Discovered VS Code MCP Tools &amp; Gate Fallbacks</h4>
+                    <div className="row">
+                      <span
+                        className={`pill ${diagnostics.gates_summary.sonar_mcp_active ? "ok" : "warn"}`}
+                      >
+                        Sonar MCP: {diagnostics.gates_summary.sonar_mcp_active ? "ACTIVE" : "FALLBACK"}
+                      </span>
+                      <span
+                        className={`pill ${diagnostics.gates_summary.fortify_mcp_active ? "ok" : "warn"}`}
+                      >
+                        Fortify MCP:{" "}
+                        {diagnostics.gates_summary.fortify_mcp_active ? "ACTIVE (RO)" : "FALLBACK"}
+                      </span>
+                      <span
+                        className={`pill ${
+                          diagnostics.gates_summary.standards_mcp_active ? "ok" : "warn"
+                        }`}
+                      >
+                        Standards MCP:{" "}
+                        {diagnostics.gates_summary.standards_mcp_active ? "ACTIVE" : "FALLBACK"}
+                      </span>
+                      <span className="pill">
+                        Fallback: {diagnostics.gates_summary.fallback_mode}
+                      </span>
+                    </div>
+                    {diagnostics.vscode.heartbeat?.discovered_tools?.length ? (
+                      <div className="col">
+                        {diagnostics.vscode.heartbeat.discovered_tools.map((t) => (
+                          <div key={t.name} className="row">
+                            <span className="badge RUNNING">{t.category}</span>
+                            <strong>{t.name}</strong>
+                            <span className="node-sub">{t.description}</span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="node-sub">
+                        No VS Code MCP heartbeat received yet. Open VS Code with the extension active
+                        or run "Harness: Refresh Diagnostics to Backend".
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid-cards">
+                    <div className="card col">
+                      <h4 className="section-title">Active Skills &amp; Guidelines</h4>
+                      {diagnostics.skills.length === 0 ? (
+                        <span className="node-sub">No skills configured in manifest.</span>
+                      ) : (
+                        diagnostics.skills.map((s, idx) => (
+                          <div key={`${s.scope}-${s.path}-${idx}`} className="row">
+                            <span className={`badge ${s.exists ? "FIXED" : "OPEN"}`}>
+                              {s.exists ? "FOUND" : "MISSING"}
+                            </span>
+                            <strong>[{s.scope}]</strong>
+                            <span>{s.path}</span>
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    <div className="card col">
+                      <h4 className="section-title">Configured Repositories</h4>
+                      {diagnostics.repos.map((r) => (
+                        <div key={r.key} className="row" style={{ justifyContent: "space-between" }}>
+                          <div>
+                            <span className={`badge ${r.exists ? "FIXED" : "OPEN"}`}>
+                              {r.exists ? "EXISTS" : "MISSING"}
+                            </span>{" "}
+                            <strong>{r.key}</strong> ({r.devUrl || "no devUrl"})
+                          </div>
+                          <span className="node-sub">
+                            Sonar:{r.sonar_enabled ? r.sonar_scope : "off"} · Fortify:
+                            {r.fortify_enabled ? r.fortify_scope : "off"}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="card">Loading diagnostics...</div>
+              )}
             </div>
           ) : (
             <ReactFlow

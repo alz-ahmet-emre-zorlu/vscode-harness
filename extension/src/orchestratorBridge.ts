@@ -116,10 +116,10 @@ export class OrchestratorBridge {
     focusHint: string,
     token: vscode.CancellationToken
   ): Promise<{ memories_saved: number; pipelines_created: number }> {
-    const turns: string[] = [];
+    const allTurns: string[] = [];
     for (const turn of history) {
       if (turn instanceof vscode.ChatRequestTurn) {
-        turns.push(`USER: ${turn.prompt}`);
+        allTurns.push(`USER: ${turn.prompt}`);
       } else if (turn instanceof vscode.ChatResponseTurn) {
         const chunks: string[] = [];
         for (const part of turn.response) {
@@ -128,12 +128,29 @@ export class OrchestratorBridge {
           }
         }
         if (chunks.length > 0) {
-          turns.push(`ASSISTANT: ${chunks.join("\n").slice(0, 1800)}`);
+          allTurns.push(`ASSISTANT: ${chunks.join("\n").slice(0, 2000)}`);
         }
       }
     }
 
-    const transcript = turns.join("\n\n").slice(-60000);
+    let selectedTurns = allTurns.slice(-20);
+    const hint = focusHint.trim();
+    if (hint) {
+      const keywords = hint
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((w) => w.length >= 3);
+      if (keywords.length > 0) {
+        const matched = allTurns.filter((t) =>
+          keywords.some((kw) => t.toLowerCase().includes(kw))
+        );
+        if (matched.length > 0) {
+          selectedTurns = matched.slice(-20);
+        }
+      }
+    }
+
+    const transcript = selectedTurns.join("\n\n").slice(-50000);
     if (!transcript.trim()) {
       return { memories_saved: 0, pipelines_created: 0 };
     }
@@ -141,17 +158,17 @@ export class OrchestratorBridge {
     const manifest = await this.requestJson<{ repos?: Record<string, unknown> }>("/api/manifest");
     const repoKeys = Object.keys(manifest.repos ?? {});
     const prompt = [
-      "Analyze the following previous VS Code Copilot Chat transcript.",
+      "Analyze the TAIL / FINAL portion of this VS Code Copilot Chat transcript.",
+      hint
+        ? `Focus specifically on topic: ${hint}`
+        : "Unless otherwise specified, prioritize the FINAL conclusions, agreed decisions, and remaining actionable tasks at the END of the conversation (ignore superseded earlier ideas).",
       "Extract:",
-      "1. `memories`: architectural decisions, bug root-causes, library rules, or conventions (scope: `project` or one of `" + repoKeys.join(", ") + "`).",
-      "2. `pipelines`: actionable unfinished tasks or repeatable workflows discussed in the chat, each with a clear `default_goal` using `[repo:<key>]` / `[group:...]` / `[project]` format.",
-      focusHint ? `Focus hint from user: ${focusHint}` : "",
+      "1. `memories`: final confirmed architectural decisions, root causes, library rules, or conventions (scope: `project` or one of `" + repoKeys.join(", ") + "`).",
+      "2. `pipelines`: actionable remaining tasks or repeatable workflows from the outcome, each with a clear `default_goal` using `[repo:<key>]` / `[group:...]` / `[project]` format.",
       "Return ONLY valid JSON: {\"memories\": [{\"scope\": \"project\", \"title\": \"...\", \"content\": \"...\", \"tags\": []}], \"pipelines\": [{\"name\": \"...\", \"description\": \"...\", \"repos\": [], \"default_goal\": \"...\", \"tags\": []}]}",
       "",
       transcript,
-    ]
-      .filter(Boolean)
-      .join("\n");
+    ].join("\n");
 
     let payload: Record<string, unknown> = { transcript };
     try {
@@ -177,6 +194,54 @@ export class OrchestratorBridge {
         body: JSON.stringify(payload),
       }
     );
+  }
+
+  async pushDiagnosticsHeartbeat(): Promise<void> {
+    const cfg = vscode.workspace.getConfiguration("vscodeHarness");
+    let gateKeywords: GateKeywords = {};
+    try {
+      const manifest = await this.requestJson<{
+        gates?: {
+          sonar?: { mcpKeywords?: string[] };
+          fortify?: { mcpKeywords?: string[] };
+          standards?: { mcpKeywords?: string[] };
+        };
+      }>("/api/manifest");
+      gateKeywords = {
+        sonar: manifest.gates?.sonar?.mcpKeywords,
+        fortify: manifest.gates?.fortify?.mcpKeywords,
+        standards: manifest.gates?.standards?.mcpKeywords,
+      };
+    } catch {
+      // Use default keywords if manifest isn't reachable.
+    }
+
+    const tools = discoverActiveLmTools(gateKeywords).map((t) => ({
+      name: t.name,
+      category: t.category,
+      description: t.description.slice(0, 160),
+    }));
+
+    let copilotModel = "";
+    try {
+      const m = await this.llm.selectModel();
+      copilotModel = m.id;
+    } catch {
+      copilotModel = "";
+    }
+
+    const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+    await this.requestJson("/api/diagnostics/vscode", {
+      method: "POST",
+      body: JSON.stringify({
+        extension_version: "0.2.0",
+        copilot_model: copilotModel,
+        max_concurrent_requests: Math.min(2, Math.max(1, cfg.get<number>("maxConcurrentRequests", 1))),
+        input_token_soft_cap: cfg.get<number>("inputTokenSoftCap", 160000),
+        workspace_folders: folders,
+        discovered_tools: tools,
+      }),
+    });
   }
 
   async planRun(

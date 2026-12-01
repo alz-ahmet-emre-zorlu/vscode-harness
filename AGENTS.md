@@ -1,0 +1,58 @@
+# AGENTS.md — `vscode-harness` Proje Anayasası ve Mimari Kararlar
+
+## 1. Bu Projeyi Neden Yaptık ve Ne İşimize Yarar?
+Kurumsal ortamlarda birden fazla repodan (**ör. Angular 22 UI, Java 25 / Spring 4.1.3 BFF, Python Flask/LangGraph/Langfuse Core, Neo4j 5.26 + PostgreSQL**) oluşan projelerde geliştirme yaparken iki temel darboğaz vardır:
+1. Harici OpenAI/Anthropic HTTP API anahtarına izin verilmez; yalnızca VS Code Copilot Chat (`vscode.lm`) kullanılabilir ve sert limitler vardır (**200k input / 32k output**, **max 1–2 eşzamanlı istek**, 3. istek fail olur).
+2. Normal sohbet ajanları tek adımda durur, repolar arası kontrat değişikliklerini unutur, eski kod/hata birikiminde bağlamı şişirir ve canlı yürütmeyi görselleştirmez.
+
+`vscode-harness`, mevcut Copilot oturumunu **iş bitene kadar durmayan**, repo-bazlı bağlam izole eden, kalite/güvenlik ve tarayıcı kapılarından geçiren **otonom bir çoklu-repo (veya tek-repo) orkestratörü**dür.
+
+---
+
+## 2. Temel Mimari Kararlar
+
+1. **Harici LLM API Yok — Yalnızca `vscode.lm`:**
+   - Python backend hiçbir dış LLM isteği yapmaz. Tüm planlama, kod üretimi ve `/absorb` çağrıları `extension/src/llmClient.ts` içindeki `CopilotLlmClient` üzerinden geçer.
+   - `ConcurrencyGate` eşzamanlı çağrıyı sert biçimde `[1, 2]` aralığına kilitler (varsayılan `1`). `TokenBudgetGuard` ve `HierarchicalContextBuilder` girdi bağlamını `160k` soft cap içinde tutar.
+2. **İnce Extension + Python Backend (FastAPI/WS) + React Flow UI:**
+   - VS Code extension yalnızca `vscode.lm`, `vscode.lm.tools`, `vscode.languages.getDiagnostics()`, `vscode.workspace.fs` ve `simpleBrowser.show` köprülerini tutar.
+   - Tüm DAG state makinesi, hafıza, context bütçesi, repo keşfi, pipeline/execution geçmişi ve Playwright tarayıcı kontrolü `backend/harness/` altındadır.
+3. **Esnek 1..N Repo Topolojisi & Otomatik Keşif:**
+   - Sabit `ui/bff/core` kısıtı yoktur; `architecture.manifest.json` 1, 2 veya N repo tanımını destekler.
+   - `repo_discovery.py` (`@harness /init` ve `Auto-Extract Info`) repolardaki `AGENTS.md`, `SKILL.md`, `DESIGN.md`, `package.json`, `pom.xml`/`build.gradle`, `pyproject.toml`, `sonar-project.properties`, `application.yml`, `angular.json` ve `.env.example` anahtarlarını otomatik okur (secret değerleri okunmaz).
+4. **Hafıza Yönetimi (Neo4j 5.26 + Offline JSON Auto-Flush):**
+   - Hafıza `project` ve repo anahtarına göre izole edilir (`MemoryStore`).
+   - Neo4j kapalıyken kayıtlar `.harness/memory.json` dosyasına `synced_to_neo4j=false` olarak yazılır; Neo4j erişilebilir olduğunda bir sonraki yazmada veya `POST /api/memory/sync` ile otomatik olarak Neo4j'e `MERGE` edilir ve `(scope, title)` ile tekilleştirilir.
+   - Node tamamlandığında ekstra LLM çağrısı yapmadan `learnedMemories` alanından otomatik hafıza çıkarılır.
+5. **Dinamik MCP Keşfi & Güvenlik Kapıları (Sonar / Fortify):**
+   - `extension/src/toolDiscovery.ts` çalışma anında `vscode.lm.tools` üzerinden aktif MCP'leri keşfeder; MCP yoksa `vscode.languages.getDiagnostics()` (SonarLint/ESLint/Checkstyle/Ruff) ve CLI'a düşer.
+   - **Sonar:** Major+ bulgular ve Quality Gate geçene kadar düzeltilir; düzeltme sonrası fonksiyonel akışın bozulmadığından emin olmak için build/test/browser **regresyon doğrulaması** tekrarlanır.
+   - **Fortify (Read-Only MCP):** Uzaktaki Fortify bulgularını kapatma yetkisi yoktur; false positive olanlar kural ID, dosya:satır, URL ve gerekçesiyle audit listesine (`GET /api/reports/false-positives`) kaydedilir.
+   - Büyük legacy issue yığınlarına takılmamak için repo bazlı `enabled` anahtarı ve varsayılan `changed_files_only` kapsamı kullanılır.
+6. **Git Bağımsız Pipelines & Sayfalı Executions + Tail-First `/absorb`:**
+   - `.harness/pipelines.json` ve `.harness/runs/*.json` git reposu olmadan çalışır.
+   - `/absorb` komutu eski sohbetin **son kısmına** (son karar ve kalan işlere) odaklanır; kullanıcı konu belirtirse ilgili bölümleri süzer.
+
+---
+
+## 3. Dizin Yapısı ve Doğrulama Komutları
+
+- `architecture.manifest.json`: Proje profili, business açıklaması, `skills`, `gates`, repo tanımları ve kontrat kuralları.
+- `backend/harness/`: FastAPI sunucusu, `DagEngine`, `MemoryStore`, `PipelineStore`, `HierarchicalContextBuilder`, `repo_discovery`, `Verifier`, `BrowserInspector`.
+- `ui/`: React 19 + `@xyflow/react` canlı graf, Pipelines, Executions, Diagnostics, False Positives, Memory ve Project ekranları.
+- `extension/`: TypeScript VS Code eklentisi (`@harness` chat participant + Webview + MCP/Diagnostics köprüsü).
+
+Bu repo üzerinde değişiklik yaparken **her zaman** şu 3 doğrulamayı çalıştırın:
+```bash
+cd backend && .venv/bin/pytest -v
+cd ../ui && npm run build
+cd ../extension && npm run compile
+```
+
+---
+
+## 4. Ajanlar İçin Çalışma Kuralları
+- Harici OpenAI/Anthropic SDK veya key gerektiren kod ekleme.
+- Eşzamanlı `vscode.lm` çağrı sınırını (`maxAllowedConcurrent: 2`) aşma.
+- Dosya yazımlarında `applyWorkspaceFile` içindeki path-traversal korumasını asla gevşetme.
+- `.env` veya gerçek kimlik bilgilerini loglama / repoya ekleme; keşifte yalnızca `.env.example` anahtar adlarını oku.

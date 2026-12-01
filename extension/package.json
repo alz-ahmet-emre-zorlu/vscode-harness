@@ -28,6 +28,10 @@
       {
         "command": "vscode-harness.stopActiveRun",
         "title": "Harness: Pause Active Run"
+      },
+      {
+        "command": "vscode-harness.syncDiagnostics",
+        "title": "Harness: Refresh Diagnostics to Backend"
       }
     ],
     "chatParticipants": [

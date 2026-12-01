@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -41,6 +43,7 @@ from .models import (
     UpdateProjectProfileRequest,
     UpdateRepoSettingsRequest,
     VerifyNodeRequest,
+    VsCodeHeartbeatRequest,
 )
 from .pipelines import PipelineStore
 from .repo_discovery import discover_repo, discover_workspace_repos
@@ -95,6 +98,7 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
     )
     ws_manager = ConnectionManager()
     task_queue: list[TaskQueueItem] = []
+    latest_vscode_heartbeat: VsCodeHeartbeatRequest | None = None
 
     def refresh_manifest_dependents() -> None:
         engine.manifest = manifest
@@ -540,6 +544,87 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
             memory_ids=mem_ids,
             pipeline_ids=pipe_ids,
         )
+
+    @app.post("/api/diagnostics/vscode")
+    async def report_vscode_heartbeat(req: VsCodeHeartbeatRequest) -> dict[str, Any]:
+        nonlocal latest_vscode_heartbeat
+        latest_vscode_heartbeat = req
+        payload = req.model_dump(mode="json")
+        await ws_manager.broadcast("DIAGNOSTICS_UPDATE", payload)
+        return {"ok": True, "tools": len(req.discovered_tools)}
+
+    @app.get("/api/diagnostics")
+    def get_diagnostics() -> dict[str, Any]:
+        sync_status = memory_store.get_sync_status()
+        neo4j_configured = bool(cfg.neo4j_uri and cfg.neo4j_password)
+        playwright_installed = importlib.util.find_spec("playwright") is not None
+
+        vscode_connected = False
+        if latest_vscode_heartbeat is not None:
+            try:
+                hb_dt = datetime.fromisoformat(latest_vscode_heartbeat.updated_at)
+                vscode_connected = (datetime.now(timezone.utc) - hb_dt).total_seconds() <= 120
+            except Exception:
+                vscode_connected = True
+
+        tools = latest_vscode_heartbeat.discovered_tools if latest_vscode_heartbeat else []
+        sonar_mcp_active = any(t.category == "sonar" for t in tools)
+        fortify_mcp_active = any(t.category == "fortify" for t in tools)
+        standards_mcp_active = any(t.category == "standards" for t in tools)
+
+        skills_status: list[dict[str, Any]] = []
+        for s in manifest.skills:
+            p = (cfg.workspace_root / s).resolve()
+            skills_status.append({"scope": "project", "path": s, "exists": p.is_file()})
+        for repo_key, repo_cfg in manifest.repos.items():
+            repo_dir = verifier.resolve_repo_dir(repo_key)
+            for s in repo_cfg.skills:
+                exists = (repo_dir / s).is_file() or (cfg.workspace_root / s).is_file()
+                skills_status.append({"scope": repo_key, "path": s, "exists": exists})
+
+        repos_status = [
+            {
+                "key": key,
+                "label": rcfg.label,
+                "path": rcfg.path,
+                "exists": verifier.resolve_repo_dir(key).exists(),
+                "devUrl": rcfg.devUrl,
+                "sonar_enabled": rcfg.sonar.enabled,
+                "sonar_scope": rcfg.sonar.scope,
+                "fortify_enabled": rcfg.fortify.enabled,
+                "fortify_scope": rcfg.fortify.scope,
+            }
+            for key, rcfg in manifest.repos.items()
+        ]
+
+        return {
+            "backend": {
+                "status": "ok",
+                "version": "0.3.0",
+                "manifest_path": str(cfg.manifest_path),
+                "workspace_root": str(cfg.workspace_root),
+            },
+            "neo4j": {
+                "mode": sync_status["mode"],
+                "configured": neo4j_configured,
+                "pending_sync": sync_status["pending_sync"],
+            },
+            "playwright": {"installed": playwright_installed},
+            "vscode": {
+                "connected": vscode_connected,
+                "heartbeat": latest_vscode_heartbeat.model_dump(mode="json")
+                if latest_vscode_heartbeat
+                else None,
+            },
+            "gates_summary": {
+                "sonar_mcp_active": sonar_mcp_active,
+                "fortify_mcp_active": fortify_mcp_active,
+                "standards_mcp_active": standards_mcp_active,
+                "fallback_mode": "VS Code Diagnostics + CLI",
+            },
+            "skills": skills_status,
+            "repos": repos_status,
+        }
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket) -> None:

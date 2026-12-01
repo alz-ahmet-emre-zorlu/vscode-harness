@@ -484,3 +484,36 @@ def test_history_import_from_vscode_export_and_structured_payload(
         assert r2.json()["memories_saved"] == 1
         assert r2.json()["pipelines_created"] == 1
         assert any(p["name"] == "Langfuse Audit Pipeline" for p in client.get("/api/pipelines").json())
+
+
+def test_diagnostics_endpoint_and_vscode_heartbeat(tmp_settings: HarnessSettings) -> None:
+    (tmp_settings.workspace_root / "AGENTS.md").write_text("# Agents", encoding="utf-8")
+    app = create_app(settings=tmp_settings)
+    with TestClient(app) as client:
+        hb = client.post(
+            "/api/diagnostics/vscode",
+            json={
+                "extension_version": "0.2.0",
+                "copilot_model": "gpt-4o",
+                "max_concurrent_requests": 1,
+                "input_token_soft_cap": 160000,
+                "workspace_folders": ["ui", "bff", "core"],
+                "discovered_tools": [
+                    {"name": "sonarqube_issues", "category": "sonar", "description": "Query SonarQube issues"}
+                ],
+            },
+        )
+        assert hb.status_code == 200
+        assert hb.json()["tools"] == 1
+
+        diag = client.get("/api/diagnostics")
+        assert diag.status_code == 200
+        data = diag.json()
+        assert data["backend"]["status"] == "ok"
+        assert data["neo4j"]["mode"] == "json"
+        assert data["vscode"]["connected"] is True
+        assert data["vscode"]["heartbeat"]["copilot_model"] == "gpt-4o"
+        assert data["gates_summary"]["sonar_mcp_active"] is True
+        assert data["gates_summary"]["fortify_mcp_active"] is False
+        assert any(s["path"] == "AGENTS.md" and s["exists"] is True for s in data["skills"])
+        assert len(data["repos"]) == 3

@@ -59,6 +59,22 @@ export function activate(context: vscode.ExtensionContext): void {
     })
   );
 
+  context.subscriptions.push(
+    vscode.commands.registerCommand("vscode-harness.syncDiagnostics", async () => {
+      const bridge = new OrchestratorBridge(getBackendUrl(), llm);
+      await bridge.pushDiagnosticsHeartbeat();
+      vscode.window.showInformationMessage("Harness diagnostics refreshed to backend.");
+    })
+  );
+
+  const sendHeartbeat = () => {
+    const bridge = new OrchestratorBridge(getBackendUrl(), llm);
+    bridge.pushDiagnosticsHeartbeat().catch(() => {});
+  };
+  sendHeartbeat();
+  const hbHandle = setInterval(sendHeartbeat, 30000);
+  context.subscriptions.push({ dispose: () => clearInterval(hbHandle) });
+
   // Listen for tasks queued from the Graph UI and prompt user in VS Code to launch via @harness.
   const pollHandle = setInterval(async () => {
     try {

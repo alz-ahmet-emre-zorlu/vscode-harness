@@ -194,3 +194,50 @@ export interface Manifest {
     description: string;
   }>;
 }
+
+export interface DiagnosticsReport {
+  backend: {
+    status: string;
+    version: string;
+    manifest_path: string;
+    workspace_root: string;
+  };
+  neo4j: {
+    mode: string;
+    configured: boolean;
+    pending_sync: number;
+  };
+  playwright: {
+    installed: boolean;
+  };
+  vscode: {
+    connected: boolean;
+    heartbeat: {
+      extension_version: string;
+      copilot_model: string;
+      max_concurrent_requests: number;
+      input_token_soft_cap: number;
+      workspace_folders: string[];
+      discovered_tools: Array<{ name: string; category: string; description: string }>;
+      updated_at: string;
+    } | null;
+  };
+  gates_summary: {
+    sonar_mcp_active: boolean;
+    fortify_mcp_active: boolean;
+    standards_mcp_active: boolean;
+    fallback_mode: string;
+  };
+  skills: Array<{ scope: string; path: string; exists: boolean }>;
+  repos: Array<{
+    key: string;
+    label: string;
+    path: string;
+    exists: boolean;
+    devUrl?: string | null;
+    sonar_enabled: boolean;
+    sonar_scope: string;
+    fortify_enabled: boolean;
+    fortify_scope: string;
+  }>;
+}
