@@ -87,12 +87,27 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const participant = vscode.chat.createChatParticipant(
     "vscode-harness.participant",
-    async (request, _chatContext, stream, token) => {
+    async (request, chatContext, stream, token) => {
       const bridge = new OrchestratorBridge(getBackendUrl(), llm);
       const command = request.command ?? "run";
       const prompt = request.prompt.trim();
 
       try {
+        if (command === "absorb") {
+          if (chatContext.history.length === 0) {
+            stream.markdown(
+              "Bu sohbette analiz edilecek önceki mesaj yok. Önceki bir Copilot sohbetini açıp en altına `@harness /absorb` yazabilir veya Graph UI -> Pipelines üzerinden `Chat: Export Chat...` JSON dosyasını içe aktarabilirsiniz."
+            );
+            return;
+          }
+          stream.progress("Analyzing Copilot Chat history -> Neo4j memories & Pipelines...");
+          const res = await bridge.absorbChatHistory(chatContext.history, prompt, token);
+          stream.markdown(
+            `Sohbet geçmişi işlendi: **${res.memories_saved}** hafıza kaydı (Neo4j/JSON) ve **${res.pipelines_created}** Pipeline oluşturuldu.`
+          );
+          return;
+        }
+
         if (command === "init") {
           stream.progress("Scanning workspace folders for AGENTS.md, package.json, pom.xml, pyproject.toml...");
           const { discovered } = await bridge.discoverAndApplyWorkspace();

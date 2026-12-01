@@ -393,3 +393,17 @@ class PaginatedExecutionsResponse(BaseModel):
     page: int
     page_size: int
     total_pages: int
+
+
+class HistoryImportRequest(BaseModel):
+    transcript: str = ""
+    exported_chat_json: dict[str, Any] | None = None
+    memories: list[CreateMemoryRequest] = Field(default_factory=list)
+    pipelines: list[CreatePipelineRequest] = Field(default_factory=list)
+
+
+class HistoryImportResponse(BaseModel):
+    memories_saved: int
+    pipelines_created: int
+    memory_ids: list[str] = Field(default_factory=list)
+    pipeline_ids: list[str] = Field(default_factory=list)

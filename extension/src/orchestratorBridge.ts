@@ -111,6 +111,74 @@ export class OrchestratorBridge {
     return { discovered: res.repos };
   }
 
+  async absorbChatHistory(
+    history: ReadonlyArray<vscode.ChatRequestTurn | vscode.ChatResponseTurn>,
+    focusHint: string,
+    token: vscode.CancellationToken
+  ): Promise<{ memories_saved: number; pipelines_created: number }> {
+    const turns: string[] = [];
+    for (const turn of history) {
+      if (turn instanceof vscode.ChatRequestTurn) {
+        turns.push(`USER: ${turn.prompt}`);
+      } else if (turn instanceof vscode.ChatResponseTurn) {
+        const chunks: string[] = [];
+        for (const part of turn.response) {
+          if (part instanceof vscode.ChatResponseMarkdownPart) {
+            chunks.push(part.value.value);
+          }
+        }
+        if (chunks.length > 0) {
+          turns.push(`ASSISTANT: ${chunks.join("\n").slice(0, 1800)}`);
+        }
+      }
+    }
+
+    const transcript = turns.join("\n\n").slice(-60000);
+    if (!transcript.trim()) {
+      return { memories_saved: 0, pipelines_created: 0 };
+    }
+
+    const manifest = await this.requestJson<{ repos?: Record<string, unknown> }>("/api/manifest");
+    const repoKeys = Object.keys(manifest.repos ?? {});
+    const prompt = [
+      "Analyze the following previous VS Code Copilot Chat transcript.",
+      "Extract:",
+      "1. `memories`: architectural decisions, bug root-causes, library rules, or conventions (scope: `project` or one of `" + repoKeys.join(", ") + "`).",
+      "2. `pipelines`: actionable unfinished tasks or repeatable workflows discussed in the chat, each with a clear `default_goal` using `[repo:<key>]` / `[group:...]` / `[project]` format.",
+      focusHint ? `Focus hint from user: ${focusHint}` : "",
+      "Return ONLY valid JSON: {\"memories\": [{\"scope\": \"project\", \"title\": \"...\", \"content\": \"...\", \"tags\": []}], \"pipelines\": [{\"name\": \"...\", \"description\": \"...\", \"repos\": [], \"default_goal\": \"...\", \"tags\": []}]}",
+      "",
+      transcript,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    let payload: Record<string, unknown> = { transcript };
+    try {
+      const reply = await this.llm.sendPrompt(prompt, token);
+      const parsed = JSON.parse(extractJsonBlock(reply.text)) as {
+        memories?: unknown[];
+        pipelines?: unknown[];
+      };
+      payload = {
+        transcript,
+        memories: Array.isArray(parsed.memories) ? parsed.memories : [],
+        pipelines: Array.isArray(parsed.pipelines) ? parsed.pipelines : [],
+      };
+    } catch {
+      // Fall back to backend deterministic transcript extractor.
+      payload = { transcript };
+    }
+
+    return this.requestJson<{ memories_saved: number; pipelines_created: number }>(
+      "/api/history/import",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
   async planRun(
     goal: string,
     token: vscode.CancellationToken

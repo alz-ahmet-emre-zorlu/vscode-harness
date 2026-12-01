@@ -28,6 +28,8 @@ from .models import (
     DiscoverRequest,
     DiscoveryResult,
     GateReportRequest,
+    HistoryImportRequest,
+    HistoryImportResponse,
     MemoryEntry,
     MemoryScope,
     NodeStatusUpdate,
@@ -464,6 +466,80 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         task_queue.append(item)
         await ws_manager.broadcast("TASK_REQUESTED", item.model_dump(mode="json"))
         return item
+
+    @app.post("/api/history/import", response_model=HistoryImportResponse)
+    async def import_chat_history(req: HistoryImportRequest) -> HistoryImportResponse:
+        mem_ids: list[str] = []
+        pipe_ids: list[str] = []
+
+        for m in req.memories:
+            saved = memory_store.add(
+                MemoryEntry(
+                    scope=m.scope,
+                    title=m.title,
+                    content=m.content,
+                    tags=sorted(set(m.tags + ["absorbed-chat"])),
+                    source="auto",
+                )
+            )
+            mem_ids.append(saved.id)
+
+        for p in req.pipelines:
+            created = pipeline_store.create(p)
+            pipe_ids.append(created.id)
+
+        # Deterministic extraction from VS Code Chat Export JSON or raw transcript when no structured arrays supplied.
+        raw_lines: list[str] = []
+        if req.exported_chat_json:
+            for item in req.exported_chat_json.get("requests", []):
+                msg_text = ((item.get("message") or {}).get("text") or "").strip()
+                if msg_text:
+                    raw_lines.append(f"USER: {msg_text}")
+                for resp in item.get("response", []) or []:
+                    val = resp.get("value") if isinstance(resp, dict) else None
+                    if isinstance(val, str) and val.strip():
+                        raw_lines.append(f"ASSISTANT: {val.strip()[:500]}")
+        if req.transcript.strip():
+            raw_lines.extend(req.transcript.strip().splitlines())
+
+        if raw_lines and not req.memories and not req.pipelines:
+            user_goals = [
+                line.replace("USER:", "").strip()
+                for line in raw_lines
+                if line.startswith("USER:") or line.lstrip().startswith(("- [ ]", "TODO:", "Goal:"))
+            ]
+            summary_body = "\n".join(raw_lines[:20])[:1200]
+            saved = memory_store.add(
+                MemoryEntry(
+                    scope="project",
+                    title="Imported Copilot Chat Decisions",
+                    content=summary_body,
+                    tags=["imported-chat"],
+                    source="auto",
+                )
+            )
+            mem_ids.append(saved.id)
+
+            if user_goals:
+                first_goal = user_goals[-1].lstrip("- [ ]").strip()
+                created = pipeline_store.create(
+                    CreatePipelineRequest(
+                        name=f"Chat Pipeline: {first_goal[:48]}",
+                        description="Auto-created from imported Copilot Chat history",
+                        repos=list(manifest.repos.keys()),
+                        default_goal=first_goal,
+                        tags=["imported-chat"],
+                    )
+                )
+                pipe_ids.append(created.id)
+
+        await ws_manager.broadcast("MEMORY_UPDATE", {"imported": len(mem_ids)})
+        return HistoryImportResponse(
+            memories_saved=len(mem_ids),
+            pipelines_created=len(pipe_ids),
+            memory_ids=mem_ids,
+            pipeline_ids=pipe_ids,
+        )
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket) -> None:

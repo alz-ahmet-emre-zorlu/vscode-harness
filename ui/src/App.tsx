@@ -180,6 +180,8 @@ export function App() {
   const [pipelineSearch, setPipelineSearch] = useState("");
   const [newPipeName, setNewPipeName] = useState("");
   const [newPipeGoal, setNewPipeGoal] = useState("");
+  const [chatImportText, setChatImportText] = useState("");
+  const [importNotice, setImportNotice] = useState("");
 
   const [executions, setExecutions] = useState<PaginatedExecutionsResponse>({
     items: [],
@@ -605,6 +607,52 @@ export function App() {
     }
   }
 
+  function applyTaskTemplate(kind: "project" | "group" | "repo") {
+    const firstRepo = repoKeys[0] ?? "ui";
+    const groupRepos = repoKeys.slice(0, 2).join("+") || "core+bff";
+    if (kind === "repo") {
+      setNewTaskGoal(
+        `[repo:${firstRepo}] Amaç: ... | Kabul: build/test geçsin, konsol/HTTP hatası 0 olsun | Sınır: Diğer repolara dokunma.`
+      );
+    } else if (kind === "group") {
+      setNewTaskGoal(
+        `[group:${groupRepos}] Amaç: ... | Kabul: kontrat ve testler geçsin, Sonar Major+ 0 olsun | Sınır: İlgisiz repolara dokunma.`
+      );
+    } else {
+      setNewTaskGoal(
+        `[project] Amaç: ... | Kabul: uçtan uca akış + browser + Sonar/Fortify gate geçsin | Sınır: Mevcut auth/chat akışı bozulmasın.`
+      );
+    }
+  }
+
+  async function importChatHistory() {
+    if (!chatImportText.trim()) return;
+    let body: Record<string, unknown> = { transcript: chatImportText.trim() };
+    try {
+      const maybeJson = JSON.parse(chatImportText);
+      if (maybeJson && Array.isArray(maybeJson.requests)) {
+        body = { exported_chat_json: maybeJson };
+      }
+    } catch {
+      // Plain text / markdown transcript.
+    }
+    const res = await fetch(`${apiBase}/api/history/import`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setChatImportText("");
+      setImportNotice(
+        `Imported ${data.memories_saved} memory + ${data.pipelines_created} pipeline`
+      );
+      fetchPipelines(pipelineSearch).catch(() => {});
+      fetchMemories(memoryScope).catch(() => {});
+      setTimeout(() => setImportNotice(""), 4000);
+    }
+  }
+
   async function saveProjectProfile() {
     const tags = projTagsText
       .split(",")
@@ -754,6 +802,9 @@ export function App() {
             if (e.key === "Enter") queueTaskToVsCode();
           }}
         />
+        <button onClick={() => applyTaskTemplate("repo")}>Template: Repo</button>
+        <button onClick={() => applyTaskTemplate("group")}>Template: Group</button>
+        <button onClick={() => applyTaskTemplate("project")}>Template: Project</button>
         <button onClick={queueTaskToVsCode}>Send Task to VS Code</button>
         {taskNotice && <span className="pill ok">{taskNotice}</span>}
       </div>
@@ -814,6 +865,28 @@ export function App() {
                     </div>
                   </div>
                 ))}
+              </div>
+
+              <div className="card col">
+                <h4 className="section-title">Import VS Code Chat Export (.json / .md) -&gt; Neo4j Memory &amp; Pipelines</h4>
+                <div className="row">
+                  <input
+                    type="file"
+                    accept=".json,.md,.txt"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (f) setChatImportText(await f.text());
+                    }}
+                  />
+                  <button onClick={importChatHistory}>Extract Memories &amp; Pipelines</button>
+                  {importNotice && <span className="pill ok">{importNotice}</span>}
+                </div>
+                <textarea
+                  rows={3}
+                  placeholder="Or paste VS Code Chat: Export Chat... JSON or markdown transcript here..."
+                  value={chatImportText}
+                  onChange={(e) => setChatImportText(e.target.value)}
+                />
               </div>
             </div>
           ) : layer === "executions" ? (

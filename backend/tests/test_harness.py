@@ -432,3 +432,55 @@ def test_repo_critical_extraction_disabled_gates_pipelines_and_executions(
 
         logs = client.get(f"/api/runs/{r1['id']}/nodes/c1/logs").json()
         assert any("On-demand log line" in line for line in logs["logs"])
+
+
+def test_history_import_from_vscode_export_and_structured_payload(
+    tmp_settings: HarnessSettings,
+) -> None:
+    app = create_app(settings=tmp_settings)
+    with TestClient(app) as client:
+        # 1) VS Code "Chat: Export Chat..." JSON structure
+        r1 = client.post(
+            "/api/history/import",
+            json={
+                "exported_chat_json": {
+                    "requests": [
+                        {
+                            "message": {"text": "Refactor Neo4j Cypher query and verify Angular /graph"},
+                            "response": [{"value": "Use parameterized MATCH queries and @xyflow/react wrapper."}],
+                        }
+                    ]
+                }
+            },
+        )
+        assert r1.status_code == 200
+        assert r1.json()["memories_saved"] == 1
+        assert r1.json()["pipelines_created"] == 1
+
+        # 2) Pre-extracted structured payload (from @harness /absorb)
+        r2 = client.post(
+            "/api/history/import",
+            json={
+                "memories": [
+                    {
+                        "scope": "core",
+                        "title": "Langfuse Callback",
+                        "content": "Always pass session_id to Langfuse handler",
+                        "tags": ["langfuse"],
+                    }
+                ],
+                "pipelines": [
+                    {
+                        "name": "Langfuse Audit Pipeline",
+                        "description": "Ensure trace propagation across Core and BFF",
+                        "repos": ["core", "bff"],
+                        "default_goal": "Verify Langfuse trace headers across Core and BFF",
+                        "tags": ["langfuse", "absorbed"],
+                    }
+                ],
+            },
+        )
+        assert r2.status_code == 200
+        assert r2.json()["memories_saved"] == 1
+        assert r2.json()["pipelines_created"] == 1
+        assert any(p["name"] == "Langfuse Audit Pipeline" for p in client.get("/api/pipelines").json())

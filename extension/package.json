@@ -43,6 +43,10 @@
             "description": "Discover workspace repos (AGENTS.md, package.json, pom.xml, pyproject.toml) and tag roles"
           },
           {
+            "name": "absorb",
+            "description": "Analyze previous Copilot Chat history in this thread, save memories to Neo4j, and create Pipelines"
+          },
+          {
             "name": "run",
             "description": "Plan a DAG and run autonomously until build, tests, and Sonar/Fortify gates pass"
           },
