@@ -1,8 +1,8 @@
 {
   "name": "vscode-harness",
   "displayName": "VS Code Autonomous Harness",
-  "description": "Autonomous multi-repo DAG orchestrator with Copilot LM bridge, scoped memory, and live React Flow execution graph.",
-  "version": "0.1.0",
+  "description": "Autonomous multi-repo DAG orchestrator with Copilot LM bridge, dynamic MCP/security gates, scoped memory, and live React Flow execution graph.",
+  "version": "0.2.0",
   "publisher": "demonare",
   "engines": {
     "vscode": "^1.95.0"
@@ -22,6 +22,10 @@
         "title": "Harness: Open Live Execution Graph"
       },
       {
+        "command": "vscode-harness.openLocalUiInSimpleBrowser",
+        "title": "Harness: Open Local UI in VS Code Browser"
+      },
+      {
         "command": "vscode-harness.stopActiveRun",
         "title": "Harness: Pause Active Run"
       }
@@ -31,16 +35,20 @@
         "id": "vscode-harness.participant",
         "name": "harness",
         "fullName": "Autonomous Harness",
-        "description": "Plans and executes multi-repo (UI/BFF/Core/DB) tasks until completion with live DAG graph.",
+        "description": "Plans and executes multi-repo (1..N repos) tasks until completion with dynamic MCP gates & live DAG graph.",
         "isSticky": true,
         "commands": [
           {
+            "name": "init",
+            "description": "Discover workspace repos (AGENTS.md, package.json, pom.xml, pyproject.toml) and tag roles"
+          },
+          {
             "name": "run",
-            "description": "Plan a DAG and run autonomously until all nodes pass verification"
+            "description": "Plan a DAG and run autonomously until build, tests, and Sonar/Fortify gates pass"
           },
           {
             "name": "browser",
-            "description": "Inspect local UI routes via Playwright (with LDAP login if configured)"
+            "description": "Inspect local UI routes via Playwright or open in VS Code Simple Browser"
           },
           {
             "name": "memory",

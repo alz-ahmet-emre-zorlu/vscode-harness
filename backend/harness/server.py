@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -17,18 +17,25 @@ from .context_builder import HierarchicalContextBuilder
 from .dag_engine import DagEngine
 from .memory import MemoryStore
 from .models import (
+    ApplyDiscoveryRequest,
     BrowserInspectRequest,
     ContextBuildRequest,
     ContextBuildResponse,
     CreateMemoryRequest,
     CreateRunRequest,
     DagRun,
+    DiscoverRequest,
+    DiscoveryResult,
+    GateReportRequest,
     MemoryEntry,
     MemoryScope,
     NodeStatusUpdate,
     OverrideRequest,
+    TaskQueueItem,
+    TaskQueueRequest,
     VerifyNodeRequest,
 )
+from .repo_discovery import discover_workspace_repos
 from .verifier import Verifier
 
 
@@ -66,7 +73,9 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         neo4j_password=cfg.neo4j_password,
     )
     engine = DagEngine(manifest=manifest, state_dir=cfg.state_dir)
-    context_builder = HierarchicalContextBuilder(manifest=manifest, memory_store=memory_store)
+    context_builder = HierarchicalContextBuilder(
+        manifest=manifest, memory_store=memory_store, workspace_root=cfg.workspace_root
+    )
     verifier = Verifier(manifest=manifest, workspace_root=cfg.workspace_root)
     browser_inspector = BrowserInspector(
         manifest=manifest,
@@ -76,6 +85,13 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         ldap_password=cfg.ldap_password,
     )
     ws_manager = ConnectionManager()
+    task_queue: list[TaskQueueItem] = []
+
+    def refresh_manifest_dependents() -> None:
+        engine.manifest = manifest
+        context_builder.manifest = manifest
+        verifier.manifest = manifest
+        browser_inspector.manifest = manifest
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -84,7 +100,7 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         finally:
             memory_store.close()
 
-    app = FastAPI(title="VS Code Harness Backend", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="VS Code Harness Backend", version="0.2.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -98,16 +114,38 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
+        sync_status = memory_store.get_sync_status()
         return {
             "status": "ok",
             "project": manifest.project.name,
-            "memory_backend": memory_store.get_backend_mode(),
+            "memory_backend": sync_status["mode"],
+            "memory_sync": sync_status,
             "llm_limits": manifest.project.llmLimits.model_dump(),
         }
 
     @app.get("/api/manifest")
     def get_manifest() -> dict[str, Any]:
         return manifest.model_dump(by_alias=True)
+
+    @app.post("/api/manifest/discover", response_model=DiscoveryResult)
+    def discover_manifest_repos(req: DiscoverRequest) -> DiscoveryResult:
+        return discover_workspace_repos(req.paths, workspace_root=cfg.workspace_root)
+
+    @app.post("/api/manifest/apply")
+    async def apply_manifest_repos(req: ApplyDiscoveryRequest) -> dict[str, Any]:
+        nonlocal manifest
+        if req.replace_existing:
+            manifest.repos = req.repos
+        else:
+            manifest.repos.update(req.repos)
+        cfg.manifest_path.write_text(
+            json.dumps(manifest.model_dump(by_alias=True), indent=2),
+            encoding="utf-8",
+        )
+        refresh_manifest_dependents()
+        dumped = manifest.model_dump(by_alias=True)
+        await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
+        return dumped
 
     @app.post("/api/runs", response_model=DagRun)
     async def create_run(req: CreateRunRequest) -> DagRun:
@@ -172,9 +210,44 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
 
         cmds = body.commands if body else None
         results = await asyncio.to_thread(verifier.run_commands, node.repo, cmds)
+        lib_findings = await asyncio.to_thread(
+            verifier.check_company_libraries, node.repo, node.files_changed
+        )
         run = engine.record_verification(run_id, node_id, results)
+        if lib_findings:
+            run = engine.record_gate_findings(
+                run_id, node_id, lib_findings, quality_gate_passed=True
+            )
         await emit_run(run)
         return run
+
+    @app.post("/api/runs/{run_id}/nodes/{node_id}/gates", response_model=DagRun)
+    async def report_node_gates(
+        run_id: str, node_id: str, body: GateReportRequest
+    ) -> DagRun:
+        try:
+            run = engine.record_gate_findings(
+                run_id=run_id,
+                node_id=node_id,
+                findings=body.findings,
+                quality_gate_passed=body.quality_gate_passed,
+                require_reverify=body.require_reverify,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        await emit_run(run)
+        return run
+
+    @app.get("/api/reports/false-positives")
+    def list_false_positives(
+        repo: str | None = Query(default=None),
+        tool: str | None = Query(default=None),
+        finding_type: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+    ) -> list[dict[str, Any]]:
+        return engine.list_false_positives(
+            repo=repo, tool=tool, finding_type=finding_type, q=q
+        )
 
     @app.post("/api/runs/{run_id}/pause", response_model=DagRun)
     async def pause_run(run_id: str) -> DagRun:
@@ -248,10 +321,17 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
             title=req.title,
             content=req.content,
             tags=req.tags,
+            source=req.source,
         )
         saved = memory_store.add(entry)
         await ws_manager.broadcast("MEMORY_UPDATE", saved.model_dump(mode="json"))
         return saved
+
+    @app.post("/api/memory/sync")
+    async def sync_memory() -> dict[str, Any]:
+        result = memory_store.try_reconnect_and_flush()
+        await ws_manager.broadcast("MEMORY_UPDATE", result)
+        return result
 
     @app.delete("/api/memory/{entry_id}")
     async def delete_memory(entry_id: str) -> dict[str, bool]:
@@ -260,6 +340,17 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Memory entry not found")
         await ws_manager.broadcast("MEMORY_UPDATE", {"deleted_id": entry_id})
         return {"deleted": True}
+
+    @app.get("/api/tasks/queue", response_model=list[TaskQueueItem])
+    def list_task_queue() -> list[TaskQueueItem]:
+        return task_queue
+
+    @app.post("/api/tasks/queue", response_model=TaskQueueItem)
+    async def enqueue_task(req: TaskQueueRequest) -> TaskQueueItem:
+        item = TaskQueueItem(goal=req.goal, source=req.source)
+        task_queue.append(item)
+        await ws_manager.broadcast("TASK_REQUESTED", item.model_dump(mode="json"))
+        return item
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket) -> None:
@@ -271,7 +362,6 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
                     {"type": "GRAPH_UPDATE", "payload": runs[0].model_dump(mode="json")}
                 )
             while True:
-                # Keep connection alive; ignore client pings.
                 await ws.receive_text()
         except WebSocketDisconnect:
             ws_manager.disconnect(ws)

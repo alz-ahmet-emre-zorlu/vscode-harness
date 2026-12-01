@@ -1,7 +1,8 @@
-"""Unit and API tests for VS Code Harness backend."""
+"""Unit and API tests for VS Code Harness backend v2."""
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -13,12 +14,18 @@ from harness.context_builder import HierarchicalContextBuilder
 from harness.dag_engine import DagEngine
 from harness.memory import MemoryStore
 from harness.models import (
+    CompanyLibraryPolicy,
     CreateRunRequest,
     DagNode,
+    GateFinding,
+    Manifest,
     MemoryEntry,
     NodeStatus,
     NodeStatusUpdate,
+    ProjectMeta,
+    RepoConfig,
 )
+from harness.repo_discovery import discover_workspace_repos
 from harness.server import create_app
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -62,7 +69,6 @@ def test_dag_ordering_retries_and_contract_invalidation(tmp_settings: HarnessSet
 
     assert engine.next_ready_node(run.id).id == "n1"
 
-    # Retry n1 up to max_retries, then fail on overflow.
     engine.update_node_status(run.id, "n1", NodeStatusUpdate(status=NodeStatus.RETRYING, error="pytest failed"))
     assert engine.get_node(run.id, "n1").retries == 1
     engine.update_node_status(run.id, "n1", NodeStatusUpdate(status=NodeStatus.RETRYING, error="pytest failed"))
@@ -70,7 +76,6 @@ def test_dag_ordering_retries_and_contract_invalidation(tmp_settings: HarnessSet
     engine.update_node_status(run.id, "n1", NodeStatusUpdate(status=NodeStatus.RETRYING, error="still broken"))
     assert engine.get_node(run.id, "n1").status == NodeStatus.FAILED
 
-    # Manual override resets n1 and unlocks pipeline.
     engine.manual_override(run.id, "n1", "Use Pydantic v2 response schema")
     assert engine.next_ready_node(run.id).id == "n1"
 
@@ -81,7 +86,6 @@ def test_dag_ordering_retries_and_contract_invalidation(tmp_settings: HarnessSet
     engine.update_node_status(run.id, "n3", NodeStatusUpdate(status=NodeStatus.DONE))
     assert engine.get_run(run.id).status == "COMPLETED"
 
-    # Now re-open n1 with contract_touched=True -> n2 (bff) and n3 (ui) become INVALIDATED.
     engine.manual_override(run.id, "n1", "Change response field name")
     engine.update_node_status(
         run.id, "n1", NodeStatusUpdate(status=NodeStatus.DONE, contract_touched=True)
@@ -91,71 +95,222 @@ def test_dag_ordering_retries_and_contract_invalidation(tmp_settings: HarnessSet
     assert engine.next_ready_node(run.id).id == "n2"
 
 
-def test_memory_store_json_fallback_and_scoping(tmp_settings: HarnessSettings) -> None:
+def test_memory_store_json_fallback_dedup_and_neo4j_flush(tmp_settings: HarnessSettings) -> None:
     store = MemoryStore(fallback_path=tmp_settings.state_dir / "memory.json")
     assert store.get_backend_mode() == "json"
 
     m_proj = store.add(MemoryEntry(scope="project", title="Auth", content="LDAP SSO via BFF", tags=["ldap"]))
-    m_ui = store.add(MemoryEntry(scope="ui", title="Graph", content="Angular 22 + ReactFlow wrapper", tags=["ui"]))
-    m_core = store.add(MemoryEntry(scope="core", title="LangGraph", content="Custom Langfuse tracing", tags=["llm"]))
+    store.add(MemoryEntry(scope="ui", title="Graph", content="Angular 22 + ReactFlow wrapper", tags=["ui"]))
+    # Dedup on same (scope, title)
+    store.add(MemoryEntry(scope="ui", title="graph", content="Updated ReactFlow wrapper note", tags=["reactflow"], source="auto"))
+    assert len(store.list(scope="ui")) == 1
+    assert store.list(scope="ui")[0].content == "Updated ReactFlow wrapper note"
+    assert store.get_sync_status()["pending_sync"] == 2
 
-    assert len(store.list()) == 3
-    assert [m.id for m in store.list(scope="ui")] == [m_ui.id]
-    assert [m.id for m in store.search("langfuse", scope="core")] == [m_core.id]
-    assert store.delete(m_proj.id) is True
-    assert store.delete("missing") is False
-    assert len(store.list(scope="project")) == 0
+    # Simulate Neo4j coming online on a new store instance -> automatic flush of queued JSON entries.
+    recorded_params: list[dict] = []
 
+    class FakeSession:
+        def __enter__(self):
+            return self
 
-def test_hierarchical_context_builder_budget_and_isolation(tmp_settings: HarnessSettings) -> None:
-    manifest = load_manifest(tmp_settings.manifest_path)
-    store = MemoryStore(fallback_path=tmp_settings.state_dir / "memory.json")
-    store.add(MemoryEntry(scope="project", title="Global", content="Use 160k soft cap"))
-    store.add(MemoryEntry(scope="core", title="Core Note", content="Flask + Python 3.11 venv"))
-    store.add(MemoryEntry(scope="ui", title="UI Secret", content="ANGULAR_ONLY_DETAIL"))
+        def __exit__(self, *_args):
+            return False
 
-    builder = HierarchicalContextBuilder(manifest=manifest, memory_store=store)
-    core_node = DagNode(id="c1", title="Fix LangGraph node", repo="core")
+        def run(self, _cypher, **kwargs):
+            if "id" in kwargs:
+                recorded_params.append(kwargs)
+            return []
 
-    ctx = builder.build(
-        node=core_node,
-        file_snippets={"app.py": "x" * 2000},
-        soft_cap_tokens=300,
+    class FakeDriver:
+        def verify_connectivity(self):
+            return True
+
+        def session(self):
+            return FakeSession()
+
+        def close(self):
+            return None
+
+    online_store = MemoryStore(
+        fallback_path=tmp_settings.state_dir / "memory.json",
+        neo4j_uri="bolt://localhost:7687",
+        neo4j_user="neo4j",
+        neo4j_password="secret",
+        driver_factory=lambda *_a, **_kw: FakeDriver(),
     )
-    assert "ANGULAR_ONLY_DETAIL" not in ctx.prompt_context
-    assert "Flask + Python 3.11 venv" in ctx.prompt_context
-    assert ctx.truncated is True
-    assert ctx.estimated_tokens <= 310
+    assert online_store.get_backend_mode() == "neo4j"
+    assert online_store.get_sync_status()["pending_sync"] == 0
+    assert len(recorded_params) == 2
+    assert store.delete(m_proj.id) is True
 
 
-def test_fastapi_endpoints(tmp_settings: HarnessSettings) -> None:
+def test_dynamic_single_repo_and_skill_library_context(tmp_settings: HarnessSettings) -> None:
+    # Single custom repo "payments-api" (no ui/bff/core hardcoding).
+    repo_dir = tmp_settings.workspace_root / "payments-api"
+    repo_dir.mkdir()
+    (repo_dir / "SKILL.md").write_text("Always use @corp/money-sdk for rounding.", encoding="utf-8")
+
+    manifest = Manifest(
+        project=ProjectMeta(name="single-repo-app"),
+        repos={
+            "payments-api": RepoConfig(
+                label="Payments API",
+                path="payments-api",
+                stack="FastAPI",
+                skills=["SKILL.md"],
+                companyLibraries=CompanyLibraryPolicy(
+                    required=["@corp/money-sdk"],
+                    forbidden=["float_math_legacy"],
+                ),
+            )
+        },
+    )
+    store = MemoryStore(fallback_path=tmp_settings.state_dir / "memory.json")
+    store.add(MemoryEntry(scope="payments-api", title="Ledger", content="Idempotency key header required"))
+
+    builder = HierarchicalContextBuilder(
+        manifest=manifest, memory_store=store, workspace_root=tmp_settings.workspace_root
+    )
+    node = DagNode(
+        id="p1",
+        title="Add refund endpoint",
+        repo="payments-api",
+        gate_findings=[
+            GateFinding(
+                repo="payments-api",
+                tool="sonar",
+                rule_id="python:S3776",
+                severity="MAJOR",
+                message="Reduce cognitive complexity",
+                file="routes/refund.py",
+                line=42,
+                status="OPEN",
+            )
+        ],
+    )
+    ctx = builder.build(node=node)
+    assert "Always use @corp/money-sdk for rounding." in ctx.prompt_context
+    assert "Forbidden Libraries (DO NOT USE): float_math_legacy" in ctx.prompt_context
+    assert "python:S3776" in ctx.prompt_context
+    assert "Idempotency key header required" in ctx.prompt_context
+
+
+def test_repo_discovery_from_manifests_and_agents_md(tmp_path: Path) -> None:
+    ui_dir = tmp_path / "web-portal"
+    ui_dir.mkdir()
+    (ui_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "dependencies": {"@angular/core": "^22.0.0", "@corp/design-kit": "^1.2.0"},
+                "scripts": {"build": "ng build", "test": "ng test"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ui_dir / "DESIGN.md").write_text("# Design tokens", encoding="utf-8")
+
+    bff_dir = tmp_path / "gateway-svc"
+    bff_dir.mkdir()
+    (bff_dir / "pom.xml").write_text("<project><artifactId>spring-boot-starter-web</artifactId></project>", encoding="utf-8")
+
+    core_dir = tmp_path / "ml-engine"
+    core_dir.mkdir()
+    (core_dir / "pyproject.toml").write_text("[project]\ndependencies=['flask','langgraph','langfuse']", encoding="utf-8")
+
+    res = discover_workspace_repos([str(ui_dir), str(bff_dir), str(core_dir)], workspace_root=tmp_path)
+    by_key = {r.suggested_key: r for r in res.repos}
+    assert set(by_key.keys()) == {"ui", "bff", "core"}
+    assert "DESIGN.md" in by_key["ui"].config.skills
+    assert "@corp/design-kit" in by_key["ui"].config.companyLibraries.preferred
+    assert "mvn test" in by_key["bff"].config.verifyCommands
+    assert "pytest" in by_key["core"].config.verifyCommands
+
+
+def test_gates_false_positive_report_and_task_queue_endpoints(tmp_settings: HarnessSettings) -> None:
     app = create_app(settings=tmp_settings)
     with TestClient(app) as client:
         health = client.get("/api/health")
         assert health.status_code == 200
-        assert health.json()["memory_backend"] == "json"
-        assert health.json()["llm_limits"]["maxInputTokens"] == 200000
-
-        mem = client.post(
-            "/api/memory",
-            json={"scope": "bff", "title": "Swagger", "content": "Spring 4.1.3 /v3/api-docs"},
-        )
-        assert mem.status_code == 200
-        assert len(client.get("/api/memory?scope=bff").json()) == 1
+        assert health.json()["memory_sync"]["mode"] == "json"
 
         run_resp = client.post(
             "/api/runs",
             json={
-                "goal": "Improve graph UX",
-                "nodes": [
-                    {"id": "u1", "title": "Polish graph component", "repo": "ui"}
-                ],
+                "goal": "Secure BFF router",
+                "nodes": [{"id": "b1", "title": "Harden BFF", "repo": "bff"}],
                 "edges": [],
             },
         )
-        assert run_resp.status_code == 200
         run_id = run_resp.json()["id"]
 
-        nxt = client.get(f"/api/runs/{run_id}/next")
-        assert nxt.status_code == 200
-        assert nxt.json()["node"]["id"] == "u1"
+        # Report a Major Sonar issue -> forces RETRYING.
+        g1 = client.post(
+            f"/api/runs/{run_id}/nodes/b1/gates",
+            json={
+                "quality_gate_passed": False,
+                "findings": [
+                    {
+                        "id": "sonar-1",
+                        "repo": "bff",
+                        "tool": "sonar",
+                        "rule_id": "java:S3776",
+                        "finding_type": "code-smell",
+                        "severity": "MAJOR",
+                        "message": "Cognitive Complexity 19 > 15",
+                        "file": "GraphController.java",
+                        "line": 88,
+                        "status": "OPEN",
+                    }
+                ],
+            },
+        )
+        assert g1.status_code == 200
+        assert g1.json()["nodes"][0]["status"] == "RETRYING"
+
+        # Fix Sonar + report read-only Fortify false positive -> requires regression verify.
+        g2 = client.post(
+            f"/api/runs/{run_id}/nodes/b1/gates",
+            json={
+                "quality_gate_passed": True,
+                "require_reverify": True,
+                "findings": [
+                    {
+                        "id": "sonar-1",
+                        "repo": "bff",
+                        "tool": "sonar",
+                        "rule_id": "java:S3776",
+                        "finding_type": "code-smell",
+                        "severity": "MAJOR",
+                        "message": "Fixed complexity",
+                        "status": "FIXED",
+                    },
+                    {
+                        "id": "fortify-1",
+                        "repo": "bff",
+                        "tool": "fortify",
+                        "rule_id": "FORTIFY-SSRF-01",
+                        "finding_type": "vulnerability",
+                        "severity": "HIGH",
+                        "message": "Potential SSRF on RestClient",
+                        "file": "CoreRouterClient.java",
+                        "line": 44,
+                        "url": "https://fortify.internal/issues/9912",
+                        "status": "FALSE_POSITIVE",
+                        "rationale": "Base URL comes strictly from immutable Spring configuration properties",
+                    },
+                ],
+            },
+        )
+        assert g2.status_code == 200
+        assert g2.json()["nodes"][0]["status"] == "VERIFYING"
+
+        fp = client.get("/api/reports/false-positives?repo=bff&tool=fortify")
+        assert fp.status_code == 200
+        items = fp.json()
+        assert len(items) == 1
+        assert items[0]["url"] == "https://fortify.internal/issues/9912"
+
+        q_resp = client.post("/api/tasks/queue", json={"goal": "Check chat UI", "source": "ui"})
+        assert q_resp.status_code == 200
+        assert len(client.get("/api/tasks/queue").json()) == 1

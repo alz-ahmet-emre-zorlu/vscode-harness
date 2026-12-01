@@ -8,7 +8,7 @@ export type NodeStatus =
   | "PAUSED"
   | "INVALIDATED";
 
-export type MemoryScope = "project" | "ui" | "bff" | "core";
+export type MemoryScope = string;
 
 export interface VerificationResult {
   command: string;
@@ -33,6 +33,29 @@ export interface BrowserCheckResult {
   error?: string | null;
 }
 
+export interface GateFinding {
+  id: string;
+  repo: string;
+  tool: string;
+  source: "mcp" | "diagnostics" | "cli";
+  rule_id: string;
+  finding_type: string;
+  severity: string;
+  message: string;
+  file: string;
+  line?: number | null;
+  url: string;
+  status: "OPEN" | "FIXED" | "FALSE_POSITIVE";
+  rationale: string;
+  created_at: string;
+}
+
+export interface FalsePositiveReportItem extends GateFinding {
+  run_id: string;
+  node_id: string;
+  node_title: string;
+}
+
 export interface DagNode {
   id: string;
   title: string;
@@ -46,7 +69,9 @@ export interface DagNode {
   diff: string;
   logs: string[];
   verification: VerificationResult[];
+  gate_findings: GateFinding[];
   browser_check?: BrowserCheckResult | null;
+  regression_verified?: boolean;
   token_usage: { input: number; output: number };
   manual_prompt?: string | null;
   contract_touched: boolean;
@@ -76,6 +101,8 @@ export interface MemoryEntry {
   title: string;
   content: string;
   tags: string[];
+  source: "manual" | "auto";
+  synced_to_neo4j: boolean;
   created_at: string;
 }
 

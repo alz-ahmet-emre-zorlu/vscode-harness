@@ -4,6 +4,7 @@ import { CopilotLlmClient } from "./llmClient";
 import { BackendDagRun, OrchestratorBridge } from "./orchestratorBridge";
 
 let activeRunId: string | null = null;
+let lastUiTaskNotificationId: string | null = null;
 
 function getBackendUrl(): string {
   return vscode.workspace
@@ -29,6 +30,24 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   context.subscriptions.push(
+    vscode.commands.registerCommand(
+      "vscode-harness.openLocalUiInSimpleBrowser",
+      async (targetUrl?: string) => {
+        let url = targetUrl;
+        if (!url) {
+          const input = await vscode.window.showInputBox({
+            prompt: "Local UI URL to open inside VS Code",
+            value: "http://localhost:4200",
+          });
+          if (!input) return;
+          url = input;
+        }
+        await vscode.commands.executeCommand("simpleBrowser.show", url);
+      }
+    )
+  );
+
+  context.subscriptions.push(
     vscode.commands.registerCommand("vscode-harness.stopActiveRun", async () => {
       if (!activeRunId) {
         vscode.window.showInformationMessage("No active Harness run to pause.");
@@ -40,6 +59,32 @@ export function activate(context: vscode.ExtensionContext): void {
     })
   );
 
+  // Listen for tasks queued from the Graph UI and prompt user in VS Code to launch via @harness.
+  const pollHandle = setInterval(async () => {
+    try {
+      const bridge = new OrchestratorBridge(getBackendUrl(), llm);
+      const queue = await bridge.requestJson<
+        Array<{ id: string; goal: string; status: string }>
+      >("/api/tasks/queue");
+      const latest = queue.filter((t) => t.status === "QUEUED").pop();
+      if (latest && latest.id !== lastUiTaskNotificationId) {
+        lastUiTaskNotificationId = latest.id;
+        const choice = await vscode.window.showInformationMessage(
+          `Harness UI queued task: "${latest.goal}"`,
+          "Run in Copilot Chat"
+        );
+        if (choice === "Run in Copilot Chat") {
+          await vscode.commands.executeCommand("workbench.action.chat.open", {
+            query: `@harness /run ${latest.goal}`,
+          });
+        }
+      }
+    } catch {
+      // Backend offline; ignore quietly.
+    }
+  }, 5000);
+  context.subscriptions.push({ dispose: () => clearInterval(pollHandle) });
+
   const participant = vscode.chat.createChatParticipant(
     "vscode-harness.participant",
     async (request, _chatContext, stream, token) => {
@@ -48,6 +93,41 @@ export function activate(context: vscode.ExtensionContext): void {
       const prompt = request.prompt.trim();
 
       try {
+        if (command === "init") {
+          stream.progress("Scanning workspace folders for AGENTS.md, package.json, pom.xml, pyproject.toml...");
+          const { discovered } = await bridge.discoverAndApplyWorkspace();
+          if (discovered.length === 0) {
+            stream.markdown("No workspace folders detected.");
+            return;
+          }
+
+          if (prompt.toLowerCase().startsWith("apply")) {
+            const reposPayload: Record<string, Record<string, unknown>> = {};
+            for (const item of discovered) {
+              reposPayload[item.suggested_key] = item.config;
+            }
+            await bridge.requestJson("/api/manifest/apply", {
+              method: "POST",
+              body: JSON.stringify({ repos: reposPayload, replace_existing: true }),
+            });
+            stream.markdown(
+              `Applied **${discovered.length}** repos to \`architecture.manifest.json\`: ${discovered
+                .map((d) => `\`${d.suggested_key}\``)
+                .join(", ")}.`
+            );
+            return;
+          }
+
+          const lines = discovered.map(
+            (d) =>
+              `- **\`${d.suggested_key}\`** (${String(d.config.stack ?? "")}) — evidence: ${d.evidence.join(", ") || "folder"}`
+          );
+          stream.markdown(
+            `Detected **${discovered.length}** workspace repo(s):\n${lines.join("\n")}\n\nRun \`@harness /init apply\` to save these tags into \`architecture.manifest.json\`.`
+          );
+          return;
+        }
+
         if (command === "stop") {
           if (!activeRunId) {
             stream.markdown("No active run to pause.");
@@ -75,9 +155,7 @@ export function activate(context: vscode.ExtensionContext): void {
           if (prompt.startsWith("add ")) {
             const rest = prompt.slice(4);
             const [scopeRaw, title, ...bodyParts] = rest.split("|").map((s) => s.trim());
-            const scope = ["project", "ui", "bff", "core"].includes(scopeRaw)
-              ? scopeRaw
-              : "project";
+            const scope = scopeRaw || "project";
             const saved = await bridge.requestJson<{ id: string; scope: string; title: string }>(
               "/api/memory",
               {
@@ -87,6 +165,7 @@ export function activate(context: vscode.ExtensionContext): void {
                   title: title || "Note",
                   content: bodyParts.join(" | ") || rest,
                   tags: [],
+                  source: "manual",
                 }),
               }
             );
@@ -94,11 +173,9 @@ export function activate(context: vscode.ExtensionContext): void {
             return;
           }
 
-          const scopeQuery = ["project", "ui", "bff", "core"].includes(prompt)
-            ? `?scope=${prompt}`
-            : "";
+          const scopeQuery = prompt ? `?scope=${encodeURIComponent(prompt)}` : "";
           const entries = await bridge.requestJson<
-            Array<{ id: string; scope: string; title: string; content: string }>
+            Array<{ id: string; scope: string; title: string; content: string; source: string }>
           >(`/api/memory${scopeQuery}`);
           if (entries.length === 0) {
             stream.markdown(
@@ -109,13 +186,18 @@ export function activate(context: vscode.ExtensionContext): void {
           stream.markdown(
             entries
               .slice(0, 15)
-              .map((m) => `- **[${m.scope}] ${m.title}**: ${m.content}`)
+              .map((m) => `- **[${m.scope} · ${m.source}] ${m.title}**: ${m.content}`)
               .join("\n")
           );
           return;
         }
 
         if (command === "browser") {
+          if (prompt.startsWith("http")) {
+            await vscode.commands.executeCommand("simpleBrowser.show", prompt);
+            stream.markdown(`Opened \`${prompt}\` inside VS Code Simple Browser.`);
+            return;
+          }
           const routes = prompt
             ? prompt.split(/\s+/).filter(Boolean)
             : ["/chat", "/graph", "/admin"];

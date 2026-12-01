@@ -1,11 +1,14 @@
-"""Hierarchical context builder respecting the 200k input / 160k soft cap."""
+"""Hierarchical context builder with dynamic repo scopes, skills, libraries, and gate feedback."""
 
 from __future__ import annotations
+
+from pathlib import Path
 
 from .memory import MemoryStore
 from .models import ContextBuildResponse, DagNode, Manifest, MemoryScope
 
 CHARS_PER_TOKEN = 4
+MAX_SKILL_FILE_CHARS = 6000
 
 
 def estimate_tokens(text: str) -> int:
@@ -14,22 +17,59 @@ def estimate_tokens(text: str) -> int:
     return max(1, (len(text) + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN)
 
 
-def _target_scope(repo: str) -> MemoryScope:
-    if repo in ("ui", "bff", "core"):
-        return repo  # type: ignore[return-value]
-    return "project"
-
-
 class HierarchicalContextBuilder:
-    """Assembles scoped prompt context for a single DAG node.
+    """Assembles scoped prompt context for any node across 1, 2, or N repos."""
 
-    Keeps global project memory and relevant API/DB contract summaries while
-    hiding unrelated repo implementation details to prevent context bloat.
-    """
-
-    def __init__(self, manifest: Manifest, memory_store: MemoryStore) -> None:
+    def __init__(
+        self,
+        manifest: Manifest,
+        memory_store: MemoryStore,
+        workspace_root: Path | None = None,
+    ) -> None:
         self.manifest = manifest
         self.memory_store = memory_store
+        self.workspace_root = workspace_root
+
+    def _target_scope(self, repo: str) -> MemoryScope:
+        if repo in self.manifest.repos:
+            return repo
+        return "project"
+
+    def _resolve_repo_root(self, repo: str) -> Path | None:
+        if self.workspace_root is None:
+            return None
+        cfg = self.manifest.repos.get(repo)
+        if cfg is None:
+            return self.workspace_root
+        p = Path(cfg.path)
+        return p if p.is_absolute() else (self.workspace_root / p).resolve()
+
+    def _load_skill_snippets(self, repo: str) -> list[str]:
+        snippets: list[str] = []
+        seen: set[Path] = set()
+
+        def try_read(base: Path | None, rel_path: str) -> None:
+            if base is None:
+                return
+            candidate = (base / rel_path).resolve()
+            if candidate in seen or not candidate.is_file():
+                return
+            seen.add(candidate)
+            text = candidate.read_text(encoding="utf-8", errors="ignore")[:MAX_SKILL_FILE_CHARS]
+            if text.strip():
+                snippets.append(f"### Skill: {rel_path}\n{text.strip()}")
+
+        for global_skill in self.manifest.skills:
+            try_read(self.workspace_root, global_skill)
+
+        repo_cfg = self.manifest.repos.get(repo)
+        if repo_cfg is not None:
+            repo_root = self._resolve_repo_root(repo)
+            for repo_skill in repo_cfg.skills:
+                try_read(repo_root, repo_skill)
+                try_read(self.workspace_root, repo_skill)
+
+        return snippets
 
     def build(
         self,
@@ -39,25 +79,23 @@ class HierarchicalContextBuilder:
         soft_cap_tokens: int | None = None,
     ) -> ContextBuildResponse:
         cap = soft_cap_tokens or self.manifest.project.llmLimits.inputSoftCap
-        scope = _target_scope(node.repo)
+        scope = self._target_scope(node.repo)
 
         project_memories = self.memory_store.list(scope="project")[:15]
         repo_memories = (
             self.memory_store.list(scope=scope)[:20] if scope != "project" else []
         )
 
-        # Filter contracts to only those touching the node's repo (or all if project/db).
+        is_global_or_db = node.repo not in self.manifest.repos
         relevant_contracts = [
             c
             for c in self.manifest.contracts
-            if node.repo in ("project", "db.neo4j", "db.postgres")
-            or c.source == node.repo
-            or c.to == node.repo
+            if is_global_or_db or c.source == node.repo or c.to == node.repo
         ]
 
         repo_cfg = self.manifest.repos.get(node.repo)
-
         sections: list[tuple[str, str]] = []
+
         sections.append(
             (
                 "task",
@@ -78,6 +116,15 @@ class HierarchicalContextBuilder:
         )
 
         if repo_cfg is not None:
+            libs = repo_cfg.companyLibraries
+            lib_lines: list[str] = []
+            if libs.required:
+                lib_lines.append(f"- Required Company Libraries: {', '.join(libs.required)}")
+            if libs.preferred:
+                lib_lines.append(f"- Preferred Libraries: {', '.join(libs.preferred)}")
+            if libs.forbidden:
+                lib_lines.append(f"- Forbidden Libraries (DO NOT USE): {', '.join(libs.forbidden)}")
+
             sections.append(
                 (
                     "target_repo",
@@ -88,36 +135,50 @@ class HierarchicalContextBuilder:
                         f"- Entry Points: {', '.join(repo_cfg.entryPoints)}\n"
                         f"- Contract Files: {', '.join(repo_cfg.contractFiles)}\n"
                         f"- Verify Commands: {', '.join(repo_cfg.verifyCommands)}\n"
-                        + (
-                            f"- Swagger Path: {repo_cfg.swaggerPath}\n"
-                            if repo_cfg.swaggerPath
-                            else ""
-                        )
+                        + (f"- Swagger Path: {repo_cfg.swaggerPath}\n" if repo_cfg.swaggerPath else "")
+                        + ("\n".join(lib_lines) + "\n" if lib_lines else "")
                     ),
                 )
             )
 
-        if relevant_contracts:
-            contract_lines = [
-                f"- {c.source} -> {c.to}: {c.description}" for c in relevant_contracts
-            ]
-            sections.append(
-                ("contracts", "## Relevant Contracts\n" + "\n".join(contract_lines))
+        # Policy reminder for security & quality gates.
+        gates = self.manifest.gates
+        sections.append(
+            (
+                "gates_policy",
+                (
+                    "## Mandatory Quality & Security Gates\n"
+                    f"- Sonar: fix {', '.join(gates.sonar.failOnSeverities)} issues & pass Quality Gate; re-verify tests/flow after fixing.\n"
+                    f"- Fortify (read-only MCP): fix real {', '.join(gates.fortify.failOnSeverities)} vulnerabilities; if false positive, report rule_id, file/line, url, and rationale without attempting remote dismissal.\n"
+                    "- Auto-memory: include any reusable discovery in `learnedMemories`."
+                ),
             )
+        )
+
+        skill_snippets = self._load_skill_snippets(node.repo)
+        if skill_snippets:
+            sections.append(("skills", "## Applicable Skills & Guidelines\n" + "\n\n".join(skill_snippets)))
+
+        if relevant_contracts:
+            contract_lines = [f"- {c.source} -> {c.to}: {c.description}" for c in relevant_contracts]
+            sections.append(("contracts", "## Relevant Contracts\n" + "\n".join(contract_lines)))
 
         if project_memories:
             mem_lines = [f"- [{m.title}] {m.content}" for m in project_memories]
-            sections.append(
-                ("project_memory", "## Global Project Memory\n" + "\n".join(mem_lines))
-            )
+            sections.append(("project_memory", "## Global Project Memory\n" + "\n".join(mem_lines)))
 
         if repo_memories:
             rmem_lines = [f"- [{m.title}] {m.content}" for m in repo_memories]
+            sections.append(("repo_memory", f"## {node.repo.upper()} Repo Memory\n" + "\n".join(rmem_lines)))
+
+        open_findings = [f for f in node.gate_findings if f.status == "OPEN"]
+        if open_findings:
+            finding_lines = [
+                f"- [{f.tool.upper()} {f.severity}] {f.rule_id} ({f.file}:{f.line or '?'}): {f.message}"
+                for f in open_findings
+            ]
             sections.append(
-                (
-                    "repo_memory",
-                    f"## {node.repo.upper()} Repo Memory\n" + "\n".join(rmem_lines),
-                )
+                ("gate_findings", "## Open Security / Quality Findings to Resolve\n" + "\n".join(finding_lines))
             )
 
         if node.verification:
@@ -140,14 +201,10 @@ class HierarchicalContextBuilder:
 
         if file_snippets:
             snippet_blocks = [
-                f"### {path}\n```\n{content}\n```"
-                for path, content in file_snippets.items()
+                f"### {path}\n```\n{content}\n```" for path, content in file_snippets.items()
             ]
-            sections.append(
-                ("files", "## Relevant Files\n" + "\n\n".join(snippet_blocks))
-            )
+            sections.append(("files", "## Relevant Files\n" + "\n\n".join(snippet_blocks)))
 
-        # Assemble within token soft cap, truncating lower-priority sections if needed.
         assembled_parts: list[str] = []
         used_tokens = 0
         truncated = False

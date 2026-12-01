@@ -4,13 +4,21 @@ import {
   Controls,
   Edge,
   Handle,
+  MarkerType,
   MiniMap,
   Node,
   NodeProps,
   Position,
   ReactFlow,
 } from "@xyflow/react";
-import type { DagNode, DagRun, Manifest, MemoryEntry, MemoryScope } from "./types";
+import type {
+  DagNode,
+  DagRun,
+  FalsePositiveReportItem,
+  Manifest,
+  MemoryEntry,
+  MemoryScope,
+} from "./types";
 
 declare global {
   interface Window {
@@ -46,12 +54,15 @@ function resolveWsUrl(apiBase: string): string {
 
 interface DagFlowNodeData extends Record<string, unknown> {
   node: DagNode;
+  selected: boolean;
 }
 
 function ExecutionNodeCard({ data }: NodeProps<Node<DagFlowNodeData>>) {
   const n = data.node;
+  const openCount = n.gate_findings?.filter((f) => f.status === "OPEN").length ?? 0;
+  const fpCount = n.gate_findings?.filter((f) => f.status === "FALSE_POSITIVE").length ?? 0;
   return (
-    <div className={`dag-node status-${n.status}`}>
+    <div className={`dag-node status-${n.status} ${data.selected ? "selected" : ""}`}>
       <Handle type="target" position={Position.Left} />
       <div className="node-meta">
         <span>{n.repo}</span>
@@ -59,8 +70,15 @@ function ExecutionNodeCard({ data }: NodeProps<Node<DagFlowNodeData>>) {
       </div>
       <div className="node-title">{n.title}</div>
       <div className="node-sub">
-        Retries: {n.retries}/{n.max_retries} · Tokens: {n.token_usage.input + n.token_usage.output}
+        Retries: {n.retries}/{n.max_retries} · Tokens:{" "}
+        {n.token_usage.input + n.token_usage.output}
       </div>
+      {(openCount > 0 || fpCount > 0) && (
+        <div className="node-sub" style={{ marginTop: 4 }}>
+          {openCount > 0 && <span className="badge OPEN">{openCount} open</span>}{" "}
+          {fpCount > 0 && <span className="badge FALSE_POSITIVE">{fpCount} FP</span>}
+        </div>
+      )}
       <Handle type="source" position={Position.Right} />
     </div>
   );
@@ -93,6 +111,9 @@ const nodeTypes = {
   archNode: ArchitectureNodeCard,
 };
 
+/**
+ * Snake/wrapped DAG grid (3 columns per band) so 6+ nodes stay large & readable.
+ */
 function computeDagPositions(nodes: DagNode[]): Record<string, { x: number; y: number }> {
   const depthMap = new Map<string, number>();
   const byId = new Map(nodes.map((n) => [n.id, n]));
@@ -112,14 +133,22 @@ function computeDagPositions(nodes: DagNode[]): Record<string, { x: number; y: n
   };
 
   nodes.forEach((n) => getDepth(n.id));
-  const laneCounts = new Map<number, number>();
+  const colsPerRow = 3;
+  const bandLaneCounts = new Map<string, number>();
   const positions: Record<string, { x: number; y: number }> = {};
 
   for (const n of nodes) {
-    const col = depthMap.get(n.id) ?? 0;
-    const row = laneCounts.get(col) ?? 0;
-    laneCounts.set(col, row + 1);
-    positions[n.id] = { x: 60 + col * 290, y: 60 + row * 135 };
+    const depth = depthMap.get(n.id) ?? 0;
+    const band = Math.floor(depth / colsPerRow);
+    const colInBand = depth % colsPerRow;
+    const laneKey = `${band}:${colInBand}`;
+    const laneIdx = bandLaneCounts.get(laneKey) ?? 0;
+    bandLaneCounts.set(laneKey, laneIdx + 1);
+
+    positions[n.id] = {
+      x: 50 + colInBand * 300,
+      y: 50 + band * 175 + laneIdx * 130,
+    };
   }
   return positions;
 }
@@ -127,20 +156,32 @@ function computeDagPositions(nodes: DagNode[]): Record<string, { x: number; y: n
 export function App() {
   const apiBase = useMemo(() => resolveApiBase(), []);
   const [layer, setLayer] = useState<"execution" | "architecture">("execution");
-  const [drawerTab, setDrawerTab] = useState<"inspector" | "memory">("inspector");
+  const [drawerTab, setDrawerTab] = useState<"inspector" | "fp" | "memory">("inspector");
   const [manifest, setManifest] = useState<Manifest | null>(null);
   const [runs, setRuns] = useState<DagRun[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string>("");
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
   const [wsConnected, setWsConnected] = useState(false);
-  const [memoryBackend, setMemoryBackend] = useState<string>("unknown");
+  const [memorySync, setMemorySync] = useState<{ mode: string; pending_sync: number }>({
+    mode: "unknown",
+    pending_sync: 0,
+  });
 
+  const [newTaskGoal, setNewTaskGoal] = useState("");
+  const [taskNotice, setTaskNotice] = useState("");
   const [overridePrompt, setOverridePrompt] = useState("");
+
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
-  const [memoryScope, setMemoryScope] = useState<MemoryScope | "all">("all");
+  const [memoryScope, setMemoryScope] = useState<MemoryScope>("all");
   const [newMemScope, setNewMemScope] = useState<MemoryScope>("project");
   const [newMemTitle, setNewMemTitle] = useState("");
   const [newMemContent, setNewMemContent] = useState("");
+
+  const [falsePositives, setFalsePositives] = useState<FalsePositiveReportItem[]>([]);
+  const [fpRepo, setFpRepo] = useState("all");
+  const [fpTool, setFpTool] = useState("all");
+  const [fpType, setFpType] = useState("all");
+  const [fpSearch, setFpSearch] = useState("");
 
   const activeRun = useMemo(
     () => runs.find((r) => r.id === selectedRunId) ?? runs[0] ?? null,
@@ -152,32 +193,46 @@ export function App() {
     [activeRun, selectedNodeId]
   );
 
+  const repoKeys = useMemo(() => Object.keys(manifest?.repos ?? {}), [manifest]);
+
+  const fetchHealth = useCallback(async () => {
+    const res = await fetch(`${apiBase}/api/health`);
+    if (res.ok) {
+      const h = await res.json();
+      setMemorySync(
+        h.memory_sync ?? { mode: h.memory_backend ?? "unknown", pending_sync: 0 }
+      );
+    }
+  }, [apiBase]);
+
   const fetchMemories = useCallback(
-    async (scope: MemoryScope | "all") => {
-      const qs = scope === "all" ? "" : `?scope=${scope}`;
+    async (scope: MemoryScope) => {
+      const qs = scope === "all" ? "" : `?scope=${encodeURIComponent(scope)}`;
       const res = await fetch(`${apiBase}/api/memory${qs}`);
-      if (res.ok) {
-        setMemories(await res.json());
-      }
+      if (res.ok) setMemories(await res.json());
     },
     [apiBase]
   );
 
+  const fetchFalsePositives = useCallback(async () => {
+    const params = new URLSearchParams();
+    if (fpRepo !== "all") params.set("repo", fpRepo);
+    if (fpTool !== "all") params.set("tool", fpTool);
+    if (fpType !== "all") params.set("finding_type", fpType);
+    if (fpSearch.trim()) params.set("q", fpSearch.trim());
+    const res = await fetch(`${apiBase}/api/reports/false-positives?${params.toString()}`);
+    if (res.ok) setFalsePositives(await res.json());
+  }, [apiBase, fpRepo, fpTool, fpType, fpSearch]);
+
   useEffect(() => {
     (async () => {
       try {
-        const [healthRes, manifestRes, runsRes] = await Promise.all([
-          fetch(`${apiBase}/api/health`),
+        await fetchHealth();
+        const [manifestRes, runsRes] = await Promise.all([
           fetch(`${apiBase}/api/manifest`),
           fetch(`${apiBase}/api/runs`),
         ]);
-        if (healthRes.ok) {
-          const h = await healthRes.json();
-          setMemoryBackend(h.memory_backend ?? "unknown");
-        }
-        if (manifestRes.ok) {
-          setManifest(await manifestRes.json());
-        }
+        if (manifestRes.ok) setManifest(await manifestRes.json());
         if (runsRes.ok) {
           const list: DagRun[] = await runsRes.json();
           setRuns(list);
@@ -187,11 +242,15 @@ export function App() {
         // Backend may still be booting.
       }
     })();
-  }, [apiBase]);
+  }, [apiBase, fetchHealth]);
 
   useEffect(() => {
     fetchMemories(memoryScope).catch(() => {});
   }, [fetchMemories, memoryScope]);
+
+  useEffect(() => {
+    fetchFalsePositives().catch(() => {});
+  }, [fetchFalsePositives, runs]);
 
   useEffect(() => {
     const ws = new WebSocket(resolveWsUrl(apiBase));
@@ -212,13 +271,16 @@ export function App() {
           setSelectedRunId((cur) => cur || updated.id);
         } else if (msg.type === "MEMORY_UPDATE") {
           fetchMemories(memoryScope).catch(() => {});
+          fetchHealth().catch(() => {});
+        } else if (msg.type === "MANIFEST_UPDATE") {
+          setManifest(msg.payload);
         }
       } catch {
-        // Ignore malformed messages.
+        // Ignore malformed events.
       }
     };
     return () => ws.close();
-  }, [apiBase, fetchMemories, memoryScope]);
+  }, [apiBase, fetchHealth, fetchMemories, memoryScope]);
 
   const { flowNodes, flowEdges } = useMemo(() => {
     if (layer === "architecture" && manifest) {
@@ -228,19 +290,14 @@ export function App() {
           activeByRepo.set(n.repo, (activeByRepo.get(n.repo) ?? 0) + 1);
         }
       }
-      const layout: Record<string, { x: number; y: number }> = {
-        ui: { x: 40, y: 150 },
-        bff: { x: 330, y: 150 },
-        core: { x: 620, y: 150 },
-        "db.neo4j": { x: 920, y: 60 },
-        "db.postgres": { x: 920, y: 240 },
-      };
 
+      const repoEntries = Object.entries(manifest.repos);
+      const dbEntries = Object.entries(manifest.databases);
       const nodes: Node[] = [
-        ...Object.entries(manifest.repos).map(([key, cfg]) => ({
+        ...repoEntries.map(([key, cfg], idx) => ({
           id: key,
           type: "archNode",
-          position: layout[key] ?? { x: 100, y: 100 },
+          position: { x: 40 + idx * 300, y: 140 },
           data: {
             label: cfg.label,
             stack: cfg.stack,
@@ -248,12 +305,12 @@ export function App() {
             activeCount: activeByRepo.get(key) ?? 0,
           },
         })),
-        ...Object.entries(manifest.databases).map(([key, cfg]) => {
+        ...dbEntries.map(([key, cfg], idx) => {
           const id = `db.${key}`;
           return {
             id,
             type: "archNode",
-            position: layout[id] ?? { x: 920, y: 150 },
+            position: { x: 40 + repoEntries.length * 300, y: 50 + idx * 170 },
             data: {
               label: cfg.label,
               stack: cfg.role,
@@ -270,6 +327,7 @@ export function App() {
         target: c.to,
         label: c.description,
         animated: true,
+        markerEnd: { type: MarkerType.ArrowClosed },
       }));
       return { flowNodes: nodes, flowEdges: edges };
     }
@@ -282,7 +340,7 @@ export function App() {
       id: n.id,
       type: "dagNode",
       position: pos[n.id] ?? { x: 60, y: 60 },
-      data: { node: n },
+      data: { node: n, selected: selectedNode?.id === n.id },
     }));
     const edges: Edge[] = activeRun.edges.map((e) => ({
       id: e.id,
@@ -290,9 +348,32 @@ export function App() {
       target: e.target,
       label: e.label,
       animated: activeRun.status === "RUNNING",
+      markerEnd: { type: MarkerType.ArrowClosed },
     }));
     return { flowNodes: nodes, flowEdges: edges };
-  }, [activeRun, layer, manifest]);
+  }, [activeRun, layer, manifest, selectedNode?.id]);
+
+  async function queueTaskToVsCode() {
+    if (!newTaskGoal.trim()) return;
+    const res = await fetch(`${apiBase}/api/tasks/queue`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ goal: newTaskGoal.trim(), source: "ui" }),
+    });
+    if (res.ok) {
+      setNewTaskGoal("");
+      setTaskNotice("Sent to VS Code (@harness)");
+      setTimeout(() => setTaskNotice(""), 3000);
+    }
+  }
+
+  async function syncMemoryNow() {
+    const res = await fetch(`${apiBase}/api/memory/sync`, { method: "POST" });
+    if (res.ok) {
+      const stats = await res.json();
+      setMemorySync({ mode: stats.mode, pending_sync: stats.pending_sync });
+    }
+  }
 
   async function togglePause() {
     if (!activeRun) return;
@@ -334,12 +415,14 @@ export function App() {
         title: newMemTitle.trim(),
         content: newMemContent.trim(),
         tags: [],
+        source: "manual",
       }),
     });
     if (res.ok) {
       setNewMemTitle("");
       setNewMemContent("");
       fetchMemories(memoryScope).catch(() => {});
+      fetchHealth().catch(() => {});
     }
   }
 
@@ -351,7 +434,14 @@ export function App() {
           <span className={`pill ${wsConnected ? "ok" : ""}`}>
             {wsConnected ? "WS Live" : "WS Disconnected"}
           </span>
-          <span className="pill">Memory: {memoryBackend}</span>
+          <button
+            className={`pill ${memorySync.pending_sync > 0 ? "warn" : ""}`}
+            onClick={syncMemoryNow}
+            title="Click to sync offline JSON memories to Neo4j"
+          >
+            Memory: {memorySync.mode}
+            {memorySync.pending_sync > 0 ? ` (${memorySync.pending_sync} pending)` : ""}
+          </button>
           {activeRun && (
             <span className="pill">
               Run {activeRun.id}: {activeRun.status}
@@ -367,7 +457,7 @@ export function App() {
             >
               {runs.map((r) => (
                 <option key={r.id} value={r.id}>
-                  {r.id} — {r.goal.slice(0, 42)}
+                  {r.id} — {r.goal.slice(0, 38)}
                 </option>
               ))}
             </select>
@@ -386,7 +476,7 @@ export function App() {
           </button>
           {activeRun && (
             <button onClick={togglePause}>
-              {activeRun.paused ? "Resume Run" : "Pause Run"}
+              {activeRun.paused ? "Resume" : "Pause"}
             </button>
           )}
           <button
@@ -394,6 +484,12 @@ export function App() {
             onClick={() => setDrawerTab("inspector")}
           >
             Inspector
+          </button>
+          <button
+            className={drawerTab === "fp" ? "active" : ""}
+            onClick={() => setDrawerTab("fp")}
+          >
+            False Positives ({falsePositives.length})
           </button>
           <button
             className={drawerTab === "memory" ? "active" : ""}
@@ -404,9 +500,23 @@ export function App() {
         </div>
       </header>
 
+      <div className="taskbar">
+        <input
+          placeholder="New task goal (queues to VS Code @harness Copilot session)..."
+          value={newTaskGoal}
+          onChange={(e) => setNewTaskGoal(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") queueTaskToVsCode();
+          }}
+        />
+        <button onClick={queueTaskToVsCode}>Send Task to VS Code</button>
+        {taskNotice && <span className="pill ok">{taskNotice}</span>}
+      </div>
+
       <div className="main">
         <div className="canvas-wrap">
           <ReactFlow
+            colorMode="dark"
             nodes={flowNodes}
             edges={flowEdges}
             nodeTypes={nodeTypes}
@@ -420,13 +530,13 @@ export function App() {
           >
             <Background />
             <Controls />
-            <MiniMap />
+            <MiniMap pannable zoomable />
           </ReactFlow>
         </div>
 
         <aside className="drawer">
-          {drawerTab === "inspector" ? (
-            selectedNode ? (
+          {drawerTab === "inspector" &&
+            (selectedNode ? (
               <>
                 <div>
                   <h4 className="section-title">Node Inspector</h4>
@@ -444,11 +554,45 @@ export function App() {
                   </div>
                 </div>
 
+                {selectedNode.gate_findings?.length > 0 && (
+                  <div>
+                    <h4 className="section-title">Security &amp; Quality Gates</h4>
+                    <div className="col">
+                      {selectedNode.gate_findings.map((f) => (
+                        <div key={f.id} className="card col">
+                          <div className="node-meta">
+                            <span>
+                              {f.tool} · {f.severity}
+                            </span>
+                            <span className={`badge ${f.status}`}>{f.status}</span>
+                          </div>
+                          <strong>{f.rule_id || f.finding_type}</strong>
+                          <div>{f.message}</div>
+                          {f.file && (
+                            <span className="node-sub">
+                              {f.file}
+                              {f.line ? `:${f.line}` : ""}
+                            </span>
+                          )}
+                          {f.rationale && (
+                            <span className="node-sub">Rationale: {f.rationale}</span>
+                          )}
+                          {f.url && (
+                            <a className="link" href={f.url} target="_blank" rel="noreferrer">
+                              {f.url}
+                            </a>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div>
                   <h4 className="section-title">Manual Override / Retry</h4>
                   <div className="card col">
                     <textarea
-                      rows={3}
+                      rows={2}
                       placeholder="Guidance prompt for this node..."
                       value={overridePrompt}
                       onChange={(e) => setOverridePrompt(e.target.value)}
@@ -479,11 +623,6 @@ export function App() {
                       {selectedNode.browser_check.error && (
                         <span>Error: {selectedNode.browser_check.error}</span>
                       )}
-                      {selectedNode.browser_check.console_errors.length > 0 && (
-                        <pre className="log-box">
-                          {selectedNode.browser_check.console_errors.join("\n")}
-                        </pre>
-                      )}
                     </div>
                   </div>
                 )}
@@ -501,33 +640,104 @@ export function App() {
 
                 {selectedNode.diff && (
                   <div>
-                    <h4 className="section-title">Diff</h4>
+                    <h4 className="section-title">Diff Summary</h4>
                     <div className="card">
-                      <pre className="log-box">{selectedNode.diff}</pre>
+                      <pre className="log-box diff-box">{selectedNode.diff}</pre>
                     </div>
                   </div>
                 )}
               </>
             ) : (
               <div className="card">
-                No DAG run loaded yet. Start one from VS Code Chat with{" "}
-                <code>@harness /run &lt;goal&gt;</code>.
+                No DAG run loaded yet. Send a task above or run{" "}
+                <code>@harness /run &lt;goal&gt;</code> in VS Code Chat.
               </div>
-            )
-          ) : (
+            ))}
+
+          {drawerTab === "fp" && (
             <>
               <div>
-                <h4 className="section-title">Scoped Memory ({memoryBackend})</h4>
+                <h4 className="section-title">False Positive Report (Read-Only Audit)</h4>
+                <div className="card col">
+                  <div className="row">
+                    <select value={fpRepo} onChange={(e) => setFpRepo(e.target.value)}>
+                      <option value="all">All Repos</option>
+                      {repoKeys.map((k) => (
+                        <option key={k} value={k}>
+                          {k}
+                        </option>
+                      ))}
+                    </select>
+                    <select value={fpTool} onChange={(e) => setFpTool(e.target.value)}>
+                      <option value="all">All Tools</option>
+                      <option value="fortify">Fortify</option>
+                      <option value="sonar">Sonar</option>
+                    </select>
+                    <select value={fpType} onChange={(e) => setFpType(e.target.value)}>
+                      <option value="all">All Types</option>
+                      <option value="vulnerability">vulnerability</option>
+                      <option value="security-hotspot">security-hotspot</option>
+                      <option value="code-smell">code-smell</option>
+                      <option value="bug">bug</option>
+                    </select>
+                  </div>
+                  <input
+                    placeholder="Filter by URL, rule ID, file, or rationale..."
+                    value={fpSearch}
+                    onChange={(e) => setFpSearch(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="col">
+                {falsePositives.length === 0 ? (
+                  <div className="card">No false-positive findings match the current filter.</div>
+                ) : (
+                  falsePositives.map((fp) => (
+                    <div key={`${fp.run_id}-${fp.id}`} className="card col">
+                      <div className="node-meta">
+                        <span>
+                          {fp.repo} · {fp.tool} · {fp.finding_type}
+                        </span>
+                        <span className="badge FALSE_POSITIVE">{fp.severity}</span>
+                      </div>
+                      <strong>{fp.rule_id || fp.message}</strong>
+                      <div>{fp.message}</div>
+                      {fp.file && (
+                        <span className="node-sub">
+                          {fp.file}
+                          {fp.line ? `:${fp.line}` : ""}
+                        </span>
+                      )}
+                      {fp.rationale && <span className="node-sub">Why FP: {fp.rationale}</span>}
+                      {fp.url && (
+                        <a className="link" href={fp.url} target="_blank" rel="noreferrer">
+                          {fp.url}
+                        </a>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
+          )}
+
+          {drawerTab === "memory" && (
+            <>
+              <div>
+                <h4 className="section-title">Scoped Memory ({memorySync.mode})</h4>
                 <div className="row">
                   <select
                     value={memoryScope}
-                    onChange={(e) => setMemoryScope(e.target.value as MemoryScope | "all")}
+                    onChange={(e) => setMemoryScope(e.target.value)}
                   >
                     <option value="all">All Scopes</option>
-                    <option value="project">Project</option>
-                    <option value="ui">UI (Angular)</option>
-                    <option value="bff">BFF (Spring)</option>
-                    <option value="core">Core (Python)</option>
+                    <option value="project">project</option>
+                    {repoKeys.map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -535,12 +745,14 @@ export function App() {
               <div className="card col">
                 <select
                   value={newMemScope}
-                  onChange={(e) => setNewMemScope(e.target.value as MemoryScope)}
+                  onChange={(e) => setNewMemScope(e.target.value)}
                 >
                   <option value="project">project</option>
-                  <option value="ui">ui</option>
-                  <option value="bff">bff</option>
-                  <option value="core">core</option>
+                  {repoKeys.map((k) => (
+                    <option key={k} value={k}>
+                      {k}
+                    </option>
+                  ))}
                 </select>
                 <input
                   placeholder="Title (e.g. LDAP cookie header)"
@@ -548,7 +760,7 @@ export function App() {
                   onChange={(e) => setNewMemTitle(e.target.value)}
                 />
                 <textarea
-                  rows={3}
+                  rows={2}
                   placeholder="Memory note..."
                   value={newMemContent}
                   onChange={(e) => setNewMemContent(e.target.value)}
@@ -560,8 +772,10 @@ export function App() {
                 {memories.map((m) => (
                   <div key={m.id} className="card col">
                     <div className="node-meta">
-                      <span>{m.scope}</span>
-                      <span>{m.id}</span>
+                      <span>
+                        {m.scope} · {m.source}
+                      </span>
+                      <span>{m.synced_to_neo4j ? "neo4j" : "json-queued"}</span>
                     </div>
                     <strong>{m.title}</strong>
                     <div>{m.content}</div>

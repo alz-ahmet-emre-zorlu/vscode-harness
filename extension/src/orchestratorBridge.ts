@@ -1,6 +1,12 @@
 import * as path from "path";
 import * as vscode from "vscode";
 import { CopilotLlmClient } from "./llmClient";
+import {
+  collectWorkspaceDiagnostics,
+  discoverActiveLmTools,
+  formatToolAndDiagnosticContext,
+  GateKeywords,
+} from "./toolDiscovery";
 
 export interface BackendDagNode {
   id: string;
@@ -26,10 +32,34 @@ interface PlannedEditFile {
   content: string;
 }
 
+interface LearnedMemoryItem {
+  scope?: string;
+  title: string;
+  content: string;
+  tags?: string[];
+}
+
+interface ReportedGateFinding {
+  id?: string;
+  tool: "sonar" | "fortify" | "standards";
+  source?: "mcp" | "diagnostics" | "cli";
+  rule_id?: string;
+  finding_type?: string;
+  severity?: string;
+  message: string;
+  file?: string;
+  line?: number;
+  url?: string;
+  status: "OPEN" | "FIXED" | "FALSE_POSITIVE";
+  rationale?: string;
+}
+
 interface NodeExecutionOutput {
   summary?: string;
   contractTouched?: boolean;
   files?: PlannedEditFile[];
+  learnedMemories?: LearnedMemoryItem[];
+  gateFindings?: ReportedGateFinding[];
 }
 
 function extractJsonBlock(raw: string): string {
@@ -67,15 +97,34 @@ export class OrchestratorBridge {
     return (await res.json()) as T;
   }
 
+  async discoverAndApplyWorkspace(): Promise<{
+    discovered: Array<{ suggested_key: string; config: Record<string, unknown>; evidence: string[] }>;
+  }> {
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    const paths = folders.map((f) => f.uri.fsPath);
+    const res = await this.requestJson<{
+      repos: Array<{ suggested_key: string; config: Record<string, unknown>; evidence: string[] }>;
+    }>("/api/manifest/discover", {
+      method: "POST",
+      body: JSON.stringify({ paths }),
+    });
+    return { discovered: res.repos };
+  }
+
   async planRun(
     goal: string,
     token: vscode.CancellationToken
   ): Promise<BackendDagRun> {
-    const manifest = await this.requestJson<Record<string, unknown>>("/api/manifest");
+    const manifest = await this.requestJson<{
+      repos?: Record<string, { label?: string; stack?: string }>;
+    }>("/api/manifest");
+    const repoKeys = Object.keys(manifest.repos ?? {});
+    const allowedRepos = [...repoKeys, "db.neo4j", "db.postgres", "project"].join(", ");
+
     const prompt = [
       "You are the planner for a multi-repo autonomous harness.",
       "Decompose the user goal into an ordered DAG JSON object with keys `nodes` and `edges`.",
-      "Each node must have: id (short string like n1), title, description, repo (one of: core, bff, ui, db.neo4j, db.postgres, project), depends_on (array of node ids).",
+      `Each node must have: id (short string like n1), title, description, repo (one of: ${allowedRepos}), depends_on (array of node ids).`,
       "Return ONLY valid JSON.",
       "",
       `Manifest summary: ${JSON.stringify(manifest).slice(0, 6000)}`,
@@ -96,30 +145,18 @@ export class OrchestratorBridge {
         edges = Array.isArray(parsed.edges) ? parsed.edges : [];
       }
     } catch {
-      // Fallback to deterministic Core -> BFF -> UI pipeline if planner output was non-JSON.
-      nodes = [
-        {
-          id: "n1",
-          title: "Inspect & update Core Python endpoints",
+      // Fallback: build a pipeline matching whatever repos exist in manifest (1, 2, or N).
+      if (repoKeys.length === 0) {
+        nodes = [{ id: "n1", title: "Execute goal", description: goal, repo: "project", depends_on: [] }];
+      } else {
+        nodes = repoKeys.map((key, idx) => ({
+          id: `n${idx + 1}`,
+          title: `Implement & verify changes in ${key}`,
           description: goal,
-          repo: "core",
-          depends_on: [],
-        },
-        {
-          id: "n2",
-          title: "Update Spring BFF router & Swagger DTOs",
-          description: goal,
-          repo: "bff",
-          depends_on: ["n1"],
-        },
-        {
-          id: "n3",
-          title: "Update Angular 22 UI & verify in browser",
-          description: goal,
-          repo: "ui",
-          depends_on: ["n2"],
-        },
-      ];
+          repo: key,
+          depends_on: idx === 0 ? [] : [`n${idx}`],
+        }));
+      }
     }
 
     return this.requestJson<BackendDagRun>("/api/runs", {
@@ -133,6 +170,21 @@ export class OrchestratorBridge {
     stream: vscode.ChatResponseStream,
     token: vscode.CancellationToken
   ): Promise<BackendDagRun> {
+    const manifest = await this.requestJson<{
+      gates?: {
+        sonar?: { mcpKeywords?: string[] };
+        fortify?: { mcpKeywords?: string[] };
+        standards?: { mcpKeywords?: string[] };
+      };
+      repos?: Record<string, { routes?: string[]; devUrl?: string }>;
+    }>("/api/manifest");
+
+    const gateKeywords: GateKeywords = {
+      sonar: manifest.gates?.sonar?.mcpKeywords,
+      fortify: manifest.gates?.fortify?.mcpKeywords,
+      standards: manifest.gates?.standards?.mcpKeywords,
+    };
+
     while (!token.isCancellationRequested) {
       const nextResp = await this.requestJson<{
         run_status: string;
@@ -143,7 +195,7 @@ export class OrchestratorBridge {
       if (!nextResp.node) {
         const finalRun = await this.requestJson<BackendDagRun>(`/api/runs/${runId}`);
         stream.markdown(
-          `\nRun \`${runId}\` stopped with status **${finalRun.status}**.\n`
+          `\nRun \`${runId}\` finished with status **${finalRun.status}**.\n`
         );
         return finalRun;
       }
@@ -159,12 +211,17 @@ export class OrchestratorBridge {
         }),
       });
 
+      const repoFolder = this.resolveWorkspaceFolder(node.repo);
+      const tools = discoverActiveLmTools(gateKeywords);
+      const diagnostics = collectWorkspaceDiagnostics(repoFolder?.uri.fsPath);
+      const toolNotes = formatToolAndDiagnosticContext(tools, diagnostics);
+
       const ctx = await this.requestJson<{
         prompt_context: string;
         estimated_tokens: number;
       }>(`/api/runs/${runId}/context/${node.id}`, {
         method: "POST",
-        body: JSON.stringify({}),
+        body: JSON.stringify({ extra_notes: toolNotes }),
       });
 
       const execPrompt = [
@@ -172,8 +229,8 @@ export class OrchestratorBridge {
         "",
         "## Output Format",
         "Return ONLY valid JSON with this structure:",
-        '{"summary": "...", "contractTouched": false, "files": [{"path": "relative/path/in/repo", "content": "full file content"}]}',
-        "If no file edit is needed, return `files: []`.",
+        '{"summary": "...", "contractTouched": false, "files": [{"path": "relative/path/in/repo", "content": "full file content"}], "learnedMemories": [{"scope": "repo_or_project", "title": "...", "content": "..."}], "gateFindings": [{"tool": "sonar|fortify|standards", "rule_id": "...", "finding_type": "vulnerability|code-smell|bug", "severity": "MAJOR|CRITICAL|HIGH", "message": "...", "file": "...", "line": 1, "url": "...", "status": "OPEN|FIXED|FALSE_POSITIVE", "rationale": "..."}]}',
+        "If no file edit or memory/gate entry is needed, omit or leave arrays empty.",
       ].join("\n");
 
       let reply;
@@ -191,11 +248,16 @@ export class OrchestratorBridge {
       const changedFiles: string[] = [];
       let contractTouched = false;
       let summary = "Applied changes";
+      let learnedMemories: LearnedMemoryItem[] = [];
+      let gateFindings: ReportedGateFinding[] = [];
 
       try {
         const parsed = JSON.parse(extractJsonBlock(reply.text)) as NodeExecutionOutput;
         if (parsed.summary) summary = parsed.summary;
         contractTouched = Boolean(parsed.contractTouched);
+        learnedMemories = Array.isArray(parsed.learnedMemories) ? parsed.learnedMemories : [];
+        gateFindings = Array.isArray(parsed.gateFindings) ? parsed.gateFindings : [];
+
         if (Array.isArray(parsed.files)) {
           for (const fileEdit of parsed.files) {
             if (fileEdit?.path && typeof fileEdit.content === "string") {
@@ -223,6 +285,22 @@ export class OrchestratorBridge {
         continue;
       }
 
+      // Persist auto-extracted memories without extra LLM calls.
+      for (const mem of learnedMemories) {
+        if (mem?.title && mem?.content) {
+          await this.requestJson("/api/memory", {
+            method: "POST",
+            body: JSON.stringify({
+              scope: mem.scope || node.repo,
+              title: mem.title,
+              content: mem.content,
+              tags: mem.tags ?? [node.repo],
+              source: "auto",
+            }),
+          }).catch(() => {});
+        }
+      }
+
       await this.requestJson(`/api/runs/${runId}/nodes/${node.id}/status`, {
         method: "POST",
         body: JSON.stringify({
@@ -235,18 +313,55 @@ export class OrchestratorBridge {
         }),
       });
 
+      // Merge any fresh IDE diagnostics (SonarLint/ESLint/Checkstyle) after edits.
+      const postEditDiags = collectWorkspaceDiagnostics(repoFolder?.uri.fsPath);
+      if (postEditDiags.length > 0 && gateFindings.length === 0) {
+        for (const d of postEditDiags.slice(0, 10)) {
+          gateFindings.push({
+            tool: d.source.toLowerCase().includes("sonar") ? "sonar" : "standards",
+            source: "diagnostics",
+            rule_id: d.code,
+            finding_type: "code-smell",
+            severity: d.severity,
+            message: d.message,
+            file: d.file,
+            line: d.line,
+            status: "OPEN",
+          });
+        }
+      }
+
+      if (gateFindings.length > 0) {
+        const hadFix = gateFindings.some((f) => f.status === "FIXED");
+        await this.requestJson(`/api/runs/${runId}/nodes/${node.id}/gates`, {
+          method: "POST",
+          body: JSON.stringify({
+            findings: gateFindings.map((f) => ({ ...f, repo: node.repo })),
+            quality_gate_passed: !gateFindings.some(
+              (f) => f.status === "OPEN" && f.tool === "sonar"
+            ),
+            require_reverify: hadFix,
+          }),
+        });
+      }
+
       const afterVerify = await this.requestJson<BackendDagRun>(
         `/api/runs/${runId}/nodes/${node.id}/verify`,
         { method: "POST", body: JSON.stringify({}) }
       );
 
       const updatedNode = afterVerify.nodes.find((n) => n.id === node.id);
-      if (updatedNode?.status === "DONE" && node.repo === "ui") {
+      const repoMeta = manifest.repos?.[node.repo];
+      if (updatedNode?.status === "DONE" && (node.repo === "ui" || repoMeta?.routes?.length)) {
         await this.requestJson(
           `/api/browser/inspect?run_id=${encodeURIComponent(runId)}&node_id=${encodeURIComponent(node.id)}`,
           {
             method: "POST",
-            body: JSON.stringify({ routes: ["/chat", "/graph", "/admin"], login_first: true }),
+            body: JSON.stringify({
+              routes: repoMeta?.routes ?? ["/chat", "/graph", "/admin"],
+              base_url: repoMeta?.devUrl,
+              login_first: true,
+            }),
           }
         );
       }
@@ -261,22 +376,29 @@ export class OrchestratorBridge {
     });
   }
 
+  private resolveWorkspaceFolder(repo: string): vscode.WorkspaceFolder | undefined {
+    const folders = vscode.workspace.workspaceFolders;
+    if (!folders || folders.length === 0) {
+      return undefined;
+    }
+    return (
+      folders.find((f) => f.name.toLowerCase() === repo.toLowerCase()) ?? folders[0]
+    );
+  }
+
   private async applyWorkspaceFile(
     repo: string,
     relPath: string,
     content: string
   ): Promise<string | null> {
-    const folders = vscode.workspace.workspaceFolders;
-    if (!folders || folders.length === 0) {
+    const matchingFolder = this.resolveWorkspaceFolder(repo);
+    if (!matchingFolder) {
       return null;
     }
 
-    const matchingFolder =
-      folders.find((f) => f.name.toLowerCase() === repo.toLowerCase()) ?? folders[0];
     const rootFs = path.resolve(matchingFolder.uri.fsPath);
     const resolved = path.resolve(rootFs, relPath);
 
-    // Block path traversal outside the target workspace folder.
     if (resolved !== rootFs && !resolved.startsWith(rootFs + path.sep)) {
       throw new Error(`Blocked unsafe file path outside workspace: ${relPath}`);
     }

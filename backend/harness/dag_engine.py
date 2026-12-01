@@ -1,4 +1,4 @@
-"""Autonomous DAG orchestration state engine with contract invalidation."""
+"""Autonomous DAG orchestration state engine with contract invalidation and gate audit."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from .models import (
     DagEdge,
     DagNode,
     DagRun,
+    GateFinding,
     Manifest,
     NodeStatus,
     NodeStatusUpdate,
@@ -22,7 +23,7 @@ READY_STATUSES = {NodeStatus.PENDING, NodeStatus.RETRYING, NodeStatus.INVALIDATE
 
 
 class DagEngine:
-    """Manages DAG runs, dependency readiness, retries, and contract invalidation."""
+    """Manages DAG runs, dependency readiness, retries, security gates, and invalidation."""
 
     def __init__(self, manifest: Manifest, state_dir: Path | None = None) -> None:
         self.manifest = manifest
@@ -65,7 +66,6 @@ class DagEngine:
             nodes.append(copy)
 
         edges = list(req.edges)
-        # Ensure edges exist for declared depends_on links so UI graph always renders them.
         existing_pairs = {(e.source, e.target) for e in edges}
         for node in nodes:
             for dep in node.depends_on:
@@ -168,12 +168,14 @@ class DagEngine:
         all_passed = all(r.passed for r in results) if results else True
         if all_passed:
             node.status = NodeStatus.DONE
+            node.regression_verified = True
             node.logs.append(f"[{utc_now_iso()}] Verification passed -> DONE")
             if node.contract_touched:
                 self.propagate_contract_invalidation(
                     run, node.repo, source_node_id=node.id
                 )
         else:
+            node.regression_verified = False
             if node.retries + 1 > node.max_retries:
                 node.status = NodeStatus.FAILED
                 node.logs.append(
@@ -191,6 +193,118 @@ class DagEngine:
         self._persist_run(run)
         return run
 
+    def record_gate_findings(
+        self,
+        run_id: str,
+        node_id: str,
+        findings: list[GateFinding],
+        quality_gate_passed: bool = True,
+        require_reverify: bool = False,
+    ) -> DagRun:
+        run = self.get_run(run_id)
+        node = self.get_node(run_id, node_id)
+
+        normalized: list[GateFinding] = []
+        for f in findings:
+            copy = f.model_copy(deep=True)
+            if not copy.repo or copy.repo == "project":
+                copy.repo = node.repo
+            normalized.append(copy)
+
+        # Merge by finding id (updates OPEN -> FIXED / FALSE_POSITIVE cleanly).
+        by_id = {f.id: f for f in node.gate_findings}
+        for f in normalized:
+            by_id[f.id] = f
+        node.gate_findings = list(by_id.values())
+
+        blocking_open = self._blocking_open_findings(node.gate_findings)
+        if blocking_open or not quality_gate_passed:
+            node.regression_verified = False
+            if node.retries + 1 > node.max_retries:
+                node.status = NodeStatus.FAILED
+                node.logs.append(
+                    f"[{utc_now_iso()}] Security/Quality Gate blocked ({len(blocking_open)} open) & max retries reached -> FAILED"
+                )
+            else:
+                node.retries += 1
+                node.status = NodeStatus.RETRYING
+                node.logs.append(
+                    f"[{utc_now_iso()}] Security/Quality Gate open ({len(blocking_open)} blocking) -> RETRYING ({node.retries}/{node.max_retries})"
+                )
+        elif require_reverify:
+            node.status = NodeStatus.VERIFYING
+            node.regression_verified = False
+            node.logs.append(
+                f"[{utc_now_iso()}] Gate fixes applied -> VERIFYING functional regression"
+            )
+        else:
+            fp_count = sum(1 for f in node.gate_findings if f.status == "FALSE_POSITIVE")
+            node.logs.append(
+                f"[{utc_now_iso()}] Security/Quality Gate passed (false_positives={fp_count})"
+            )
+
+        self._recompute_run_status(run)
+        run.updated_at = utc_now_iso()
+        self._persist_run(run)
+        return run
+
+    def _blocking_open_findings(self, findings: list[GateFinding]) -> list[GateFinding]:
+        gates = self.manifest.gates
+        blocking: list[GateFinding] = []
+        for f in findings:
+            if f.status != "OPEN":
+                continue
+            sev = f.severity.upper()
+            tool = f.tool.lower()
+            if "sonar" in tool and gates.sonar.enabled:
+                if sev in {s.upper() for s in gates.sonar.failOnSeverities}:
+                    blocking.append(f)
+            elif "fortify" in tool and gates.fortify.enabled:
+                if sev in {s.upper() for s in gates.fortify.failOnSeverities}:
+                    blocking.append(f)
+            elif gates.standards.enabled:
+                if sev in {s.upper() for s in gates.standards.failOnSeverities}:
+                    blocking.append(f)
+        return blocking
+
+    def list_false_positives(
+        self,
+        repo: str | None = None,
+        tool: str | None = None,
+        finding_type: str | None = None,
+        q: str | None = None,
+    ) -> list[dict]:
+        query = (q or "").strip().lower()
+        results: list[dict] = []
+        for run in self.list_runs():
+            for node in run.nodes:
+                for f in node.gate_findings:
+                    if f.status != "FALSE_POSITIVE":
+                        continue
+                    f_repo = f.repo or node.repo
+                    if repo and repo != "all" and f_repo != repo:
+                        continue
+                    if tool and tool != "all" and f.tool.lower() != tool.lower():
+                        continue
+                    if finding_type and finding_type != "all" and f.finding_type.lower() != finding_type.lower():
+                        continue
+                    if query:
+                        haystack = " ".join(
+                            [f.rule_id, f.message, f.file, f.url, f.rationale, f.finding_type]
+                        ).lower()
+                        if query not in haystack:
+                            continue
+                    results.append(
+                        {
+                            "run_id": run.id,
+                            "node_id": node.id,
+                            "node_title": node.title,
+                            "repo": f_repo,
+                            **f.model_dump(mode="json"),
+                        }
+                    )
+        return results
+
     def record_browser_check(
         self, run_id: str, node_id: str, result: BrowserCheckResult
     ) -> DagRun:
@@ -207,7 +321,6 @@ class DagEngine:
     def propagate_contract_invalidation(
         self, run: DagRun, changed_repo: str, source_node_id: str
     ) -> list[str]:
-        """Mark downstream repo nodes as INVALIDATED when an upstream contract changes."""
         downstream = set(self.manifest.invalidationRules.get(changed_repo, []))
         if not downstream:
             return []
@@ -270,7 +383,10 @@ class DagEngine:
         statuses = [n.status for n in run.nodes]
         if all(s == NodeStatus.DONE for s in statuses):
             run.status = "COMPLETED"
-        elif any(s in READY_STATUSES or s in (NodeStatus.RUNNING, NodeStatus.VERIFYING) for s in statuses):
+        elif any(
+            s in READY_STATUSES or s in (NodeStatus.RUNNING, NodeStatus.VERIFYING)
+            for s in statuses
+        ):
             run.status = "RUNNING"
         elif any(s == NodeStatus.FAILED for s in statuses):
             run.status = "FAILED"

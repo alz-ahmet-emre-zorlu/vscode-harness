@@ -1,4 +1,4 @@
-"""Verification runner for per-repo build, typecheck, and test gates."""
+"""Verification runner for per-repo build, test, and company library policy gates."""
 
 from __future__ import annotations
 
@@ -6,11 +6,11 @@ import subprocess
 import time
 from pathlib import Path
 
-from .models import Manifest, VerificationResult
+from .models import GateFinding, Manifest, VerificationResult
 
 
 class Verifier:
-    """Runs manifest-configured verification commands inside each repo root."""
+    """Runs manifest-configured verification commands and library policy checks."""
 
     def __init__(self, manifest: Manifest, workspace_root: Path) -> None:
         self.manifest = manifest
@@ -26,6 +26,44 @@ class Verifier:
         else:
             candidate = candidate.resolve()
         return candidate
+
+    def check_company_libraries(
+        self, repo: str, files_changed: list[str]
+    ) -> list[GateFinding]:
+        cfg = self.manifest.repos.get(repo)
+        if cfg is None or not cfg.companyLibraries.forbidden or not files_changed:
+            return []
+
+        repo_dir = self.resolve_repo_dir(repo)
+        if not repo_dir.exists():
+            return []
+
+        findings: list[GateFinding] = []
+        for rel in files_changed:
+            target = (repo_dir / rel).resolve()
+            if not target.is_file():
+                continue
+            try:
+                target.relative_to(repo_dir)
+            except ValueError:
+                continue
+            content = target.read_text(encoding="utf-8", errors="ignore")
+            for forbidden in cfg.companyLibraries.forbidden:
+                if forbidden in content:
+                    findings.append(
+                        GateFinding(
+                            repo=repo,
+                            tool="standards",
+                            source="cli",
+                            rule_id="company-library-forbidden",
+                            finding_type="library-policy",
+                            severity="ERROR",
+                            message=f"Forbidden library '{forbidden}' referenced in {rel}",
+                            file=rel,
+                            status="OPEN",
+                        )
+                    )
+        return findings
 
     def run_commands(
         self,

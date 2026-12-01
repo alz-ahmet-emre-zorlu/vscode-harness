@@ -25,8 +25,9 @@ class NodeStatus(str, Enum):
     INVALIDATED = "INVALIDATED"
 
 
-MemoryScope = Literal["project", "ui", "bff", "core"]
-RepoTarget = Literal["project", "ui", "bff", "core", "db.neo4j", "db.postgres"]
+# Dynamic scope and repo identifiers support 1, 2, or N repositories.
+MemoryScope = str
+RepoTarget = str
 
 
 class LlmLimits(BaseModel):
@@ -52,12 +53,54 @@ class AuthConfig(BaseModel):
     submitSelector: str = "button[type='submit']"
 
 
+class CompanyLibraryPolicy(BaseModel):
+    required: list[str] = Field(default_factory=list)
+    preferred: list[str] = Field(default_factory=list)
+    forbidden: list[str] = Field(default_factory=list)
+
+
+class GateRuleConfig(BaseModel):
+    enabled: bool = True
+    readOnlyMcp: bool = False
+    failOnSeverities: list[str] = Field(default_factory=list)
+    requireQualityGatePass: bool = False
+    allowFalsePositiveReport: bool = True
+    reverifyFlowAfterFix: bool = True
+    mcpKeywords: list[str] = Field(default_factory=list)
+
+
+class GatesConfig(BaseModel):
+    sonar: GateRuleConfig = Field(
+        default_factory=lambda: GateRuleConfig(
+            failOnSeverities=["BLOCKER", "CRITICAL", "MAJOR"],
+            requireQualityGatePass=True,
+            mcpKeywords=["sonar", "sonarqube", "sonarlint"],
+        )
+    )
+    fortify: GateRuleConfig = Field(
+        default_factory=lambda: GateRuleConfig(
+            readOnlyMcp=True,
+            failOnSeverities=["CRITICAL", "HIGH"],
+            mcpKeywords=["fortify", "sast", "fod"],
+        )
+    )
+    standards: GateRuleConfig = Field(
+        default_factory=lambda: GateRuleConfig(
+            failOnSeverities=["ERROR"],
+            allowFalsePositiveReport=False,
+            mcpKeywords=["lint", "style", "standard", "guideline"],
+        )
+    )
+
+
 class RepoConfig(BaseModel):
     label: str
     path: str
     stack: str = ""
     entryPoints: list[str] = Field(default_factory=list)
     contractFiles: list[str] = Field(default_factory=list)
+    skills: list[str] = Field(default_factory=list)
+    companyLibraries: CompanyLibraryPolicy = Field(default_factory=CompanyLibraryPolicy)
     verifyCommands: list[str] = Field(default_factory=list)
     devUrl: str | None = None
     swaggerPath: str | None = None
@@ -81,8 +124,10 @@ class ContractEdge(BaseModel):
 
 
 class Manifest(BaseModel):
-    version: str = "1.0"
+    version: str = "2.0"
     project: ProjectMeta
+    skills: list[str] = Field(default_factory=list)
+    gates: GatesConfig = Field(default_factory=GatesConfig)
     repos: dict[str, RepoConfig] = Field(default_factory=dict)
     databases: dict[str, DatabaseConfig] = Field(default_factory=dict)
     contracts: list[ContractEdge] = Field(default_factory=list)
@@ -112,6 +157,23 @@ class BrowserCheckResult(BaseModel):
     error: str | None = None
 
 
+class GateFinding(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex[:8])
+    repo: str = "project"
+    tool: str = "sonar"
+    source: Literal["mcp", "diagnostics", "cli"] = "mcp"
+    rule_id: str = ""
+    finding_type: str = "issue"
+    severity: str = "MAJOR"
+    message: str
+    file: str = ""
+    line: int | None = None
+    url: str = ""
+    status: Literal["OPEN", "FIXED", "FALSE_POSITIVE"] = "OPEN"
+    rationale: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
 class DagNode(BaseModel):
     id: str
     title: str
@@ -125,7 +187,9 @@ class DagNode(BaseModel):
     diff: str = ""
     logs: list[str] = Field(default_factory=list)
     verification: list[VerificationResult] = Field(default_factory=list)
+    gate_findings: list[GateFinding] = Field(default_factory=list)
     browser_check: BrowserCheckResult | None = None
+    regression_verified: bool = False
     token_usage: dict[str, int] = Field(default_factory=lambda: {"input": 0, "output": 0})
     manual_prompt: str | None = None
     contract_touched: bool = False
@@ -175,6 +239,12 @@ class VerifyNodeRequest(BaseModel):
     commands: list[str] | None = None
 
 
+class GateReportRequest(BaseModel):
+    findings: list[GateFinding] = Field(default_factory=list)
+    quality_gate_passed: bool = True
+    require_reverify: bool = False
+
+
 class BrowserInspectRequest(BaseModel):
     base_url: str | None = None
     routes: list[str] = Field(default_factory=lambda: ["/chat", "/graph", "/admin"])
@@ -187,6 +257,8 @@ class MemoryEntry(BaseModel):
     title: str
     content: str
     tags: list[str] = Field(default_factory=list)
+    source: Literal["manual", "auto"] = "manual"
+    synced_to_neo4j: bool = False
     created_at: str = Field(default_factory=utc_now_iso)
 
 
@@ -195,6 +267,7 @@ class CreateMemoryRequest(BaseModel):
     title: str
     content: str
     tags: list[str] = Field(default_factory=list)
+    source: Literal["manual", "auto"] = "manual"
 
 
 class ContextBuildRequest(BaseModel):
@@ -211,3 +284,35 @@ class ContextBuildResponse(BaseModel):
     truncated: bool
     prompt_context: str
     sections: dict[str, Any] = Field(default_factory=dict)
+
+
+class TaskQueueItem(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex[:10])
+    goal: str
+    source: Literal["ui", "chat"] = "ui"
+    status: Literal["QUEUED", "CLAIMED"] = "QUEUED"
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class TaskQueueRequest(BaseModel):
+    goal: str
+    source: Literal["ui", "chat"] = "ui"
+
+
+class DiscoveredRepo(BaseModel):
+    suggested_key: str
+    config: RepoConfig
+    evidence: list[str] = Field(default_factory=list)
+
+
+class DiscoverRequest(BaseModel):
+    paths: list[str] = Field(default_factory=list)
+
+
+class DiscoveryResult(BaseModel):
+    repos: list[DiscoveredRepo] = Field(default_factory=list)
+
+
+class ApplyDiscoveryRequest(BaseModel):
+    repos: dict[str, RepoConfig]
+    replace_existing: bool = False
