@@ -39,6 +39,7 @@ class HarnessSettings:
     ui_url: str
     ldap_user: str
     ldap_password: str
+    manifest_write_path: Path | None = None
 
 
 def find_workspace_root() -> Path:
@@ -56,10 +57,18 @@ def load_settings(workspace_root: Path | None = None) -> HarnessSettings:
     root = (workspace_root or find_workspace_root()).resolve()
     _load_dotenv_file(root / ".env")
 
-    manifest_env = os.getenv("HARNESS_MANIFEST_PATH", "architecture.manifest.json")
-    manifest_path = Path(manifest_env)
-    if not manifest_path.is_absolute():
-        manifest_path = (root / manifest_path).resolve()
+    manifest_env = os.getenv("HARNESS_MANIFEST_PATH", "").strip()
+    if manifest_env:
+        explicit = Path(manifest_env)
+        if not explicit.is_absolute():
+            explicit = (root / explicit).resolve()
+        manifest_path = explicit
+        manifest_write_path = explicit
+    else:
+        local_manifest = (root / "architecture.manifest.local.json").resolve()
+        template_manifest = (root / "architecture.manifest.json").resolve()
+        manifest_path = local_manifest if local_manifest.is_file() else template_manifest
+        manifest_write_path = local_manifest
 
     state_dir = root / ".harness"
     screenshots_dir = state_dir / "screenshots"
@@ -67,6 +76,7 @@ def load_settings(workspace_root: Path | None = None) -> HarnessSettings:
     return HarnessSettings(
         workspace_root=root,
         manifest_path=manifest_path,
+        manifest_write_path=manifest_write_path,
         state_dir=state_dir,
         screenshots_dir=screenshots_dir,
         host=os.getenv("HARNESS_HOST", "127.0.0.1"),

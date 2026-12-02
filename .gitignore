@@ -16,6 +16,8 @@ __pycache__/
 .harness/runs/
 .harness/screenshots/
 .harness/memory.json
+.harness/pipelines.json
+architecture.manifest.local.json
 
 # OS & editor
 .DS_Store

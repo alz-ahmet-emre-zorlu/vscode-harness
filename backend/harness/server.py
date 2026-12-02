@@ -106,6 +106,13 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         verifier.manifest = manifest
         browser_inspector.manifest = manifest
 
+    def persist_manifest() -> None:
+        target_path = cfg.manifest_write_path or cfg.manifest_path
+        target_path.write_text(
+            json.dumps(manifest.model_dump(by_alias=True), indent=2),
+            encoding="utf-8",
+        )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         try:
@@ -151,10 +158,7 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         manifest.project.businessDescription = req.businessDescription
         manifest.project.tags = [t.strip() for t in req.tags if t.strip()]
         manifest.project.customInstructions = req.customInstructions
-        cfg.manifest_path.write_text(
-            json.dumps(manifest.model_dump(by_alias=True), indent=2),
-            encoding="utf-8",
-        )
+        persist_manifest()
         refresh_manifest_dependents()
         dumped = manifest.model_dump(by_alias=True)
         await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
@@ -175,10 +179,7 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
             target.sonar = req.sonar
         if req.fortify is not None:
             target.fortify = req.fortify
-        cfg.manifest_path.write_text(
-            json.dumps(manifest.model_dump(by_alias=True), indent=2),
-            encoding="utf-8",
-        )
+        persist_manifest()
         refresh_manifest_dependents()
         dumped = manifest.model_dump(by_alias=True)
         await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
@@ -201,10 +202,7 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
                 repo_cfg.sonar.projectKey = discovered.sonar.projectKey
             if discovered.extractedMeta:
                 repo_cfg.extractedMeta.update(discovered.extractedMeta)
-        cfg.manifest_path.write_text(
-            json.dumps(manifest.model_dump(by_alias=True), indent=2),
-            encoding="utf-8",
-        )
+        persist_manifest()
         refresh_manifest_dependents()
         dumped = manifest.model_dump(by_alias=True)
         await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
@@ -260,10 +258,7 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
             manifest.repos = req.repos
         else:
             manifest.repos.update(req.repos)
-        cfg.manifest_path.write_text(
-            json.dumps(manifest.model_dump(by_alias=True), indent=2),
-            encoding="utf-8",
-        )
+        persist_manifest()
         refresh_manifest_dependents()
         dumped = manifest.model_dump(by_alias=True)
         await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
@@ -607,6 +602,7 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
                 "status": "ok",
                 "version": "0.3.0",
                 "manifest_path": str(cfg.manifest_path),
+                "manifest_write_path": str(cfg.manifest_write_path or cfg.manifest_path),
                 "workspace_root": str(cfg.workspace_root),
             },
             "neo4j": {

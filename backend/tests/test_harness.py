@@ -573,3 +573,40 @@ def test_parallel_runs_scope_lock_and_cross_run_drift(tmp_settings: HarnessSetti
         )
         refreshed_b = client.get(f"/api/runs/{run_b['id']}").json()
         assert any("Cross-run contract drift" in w for w in refreshed_b["warnings"])
+
+
+def test_local_manifest_override_protects_tracked_template(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.config import load_settings
+
+    monkeypatch.delenv("HARNESS_MANIFEST_PATH", raising=False)
+    template = tmp_path / "architecture.manifest.json"
+    shutil.copy(REPO_ROOT / "architecture.manifest.json", template)
+    original_template_text = template.read_text(encoding="utf-8")
+
+    # Initially reads template, but writes to gitignored architecture.manifest.local.json.
+    settings = load_settings(workspace_root=tmp_path)
+    assert settings.manifest_path == template
+    assert settings.manifest_write_path == (tmp_path / "architecture.manifest.local.json").resolve()
+
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        resp = client.put(
+            "/api/manifest/project",
+            json={
+                "name": "fork-custom-app",
+                "projectType": "single-repo-app",
+                "description": "Custom local config",
+                "businessDescription": "Fork internal config",
+                "tags": ["fork-local"],
+                "customInstructions": "",
+            },
+        )
+        assert resp.status_code == 200
+
+    # Template file must stay untouched; local override file must now exist and take precedence.
+    assert template.read_text(encoding="utf-8") == original_template_text
+    reloaded = load_settings(workspace_root=tmp_path)
+    assert reloaded.manifest_path == (tmp_path / "architecture.manifest.local.json").resolve()
+    assert load_manifest(reloaded.manifest_path).project.name == "fork-custom-app"
