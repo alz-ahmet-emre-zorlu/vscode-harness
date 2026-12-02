@@ -3,7 +3,10 @@
   "displayName": "VS Code Autonomous Harness",
   "description": "Autonomous multi-repo DAG orchestrator with Copilot LM bridge, dynamic MCP/security gates, scoped memory, and live React Flow execution graph.",
   "version": "0.2.0",
-  "publisher": "demonare",
+  "publisher": "ahmet-emre-zorlu",
+  "author": {
+    "name": "Ahmet Emre Zorlu"
+  },
   "engines": {
     "vscode": "^1.95.0"
   },
