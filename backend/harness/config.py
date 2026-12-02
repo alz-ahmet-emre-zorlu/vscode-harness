@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from .models import Manifest
+
+_ENV_REF_RE = re.compile(r"\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 def _load_dotenv_file(env_path: Path) -> None:
@@ -20,6 +23,7 @@ def _load_dotenv_file(env_path: Path) -> None:
         key, _, value = line.partition("=")
         key = key.strip()
         value = value.strip().strip('"').strip("'")
+        value = _ENV_REF_RE.sub(lambda m: os.environ.get(m.group(1), ""), value)
         if key and key not in os.environ:
             os.environ[key] = value
 

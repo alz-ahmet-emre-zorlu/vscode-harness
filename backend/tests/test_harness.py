@@ -610,3 +610,23 @@ def test_local_manifest_override_protects_tracked_template(
     reloaded = load_settings(workspace_root=tmp_path)
     assert reloaded.manifest_path == (tmp_path / "architecture.manifest.local.json").resolve()
     assert load_manifest(reloaded.manifest_path).project.name == "fork-custom-app"
+
+
+def test_dotenv_expands_pc_env_references(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.config import load_settings
+
+    shutil.copy(REPO_ROOT / "architecture.manifest.json", tmp_path / "architecture.manifest.json")
+    monkeypatch.setenv("CORP_USERNAME", "jdoe")
+    monkeypatch.setenv("CORP_NEO4J_PASS", "neo-pass-123")
+    monkeypatch.delenv("HARNESS_LDAP_USER", raising=False)
+    monkeypatch.delenv("NEO4J_PASSWORD", raising=False)
+
+    (tmp_path / ".env").write_text(
+        "HARNESS_LDAP_USER=${env:CORP_USERNAME}\nNEO4J_PASSWORD=${CORP_NEO4J_PASS}\n",
+        encoding="utf-8",
+    )
+    settings = load_settings(workspace_root=tmp_path)
+    assert settings.ldap_user == "jdoe"
+    assert settings.neo4j_password == "neo-pass-123"

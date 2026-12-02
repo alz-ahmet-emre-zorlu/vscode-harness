@@ -44,16 +44,31 @@ body,
 
 .taskbar {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
-  padding: 7px 14px;
+  padding: 8px 14px;
   background: #0e1627;
   border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
 }
 
-.taskbar input {
+.taskbar input,
+.taskbar textarea {
   flex: 1;
-  min-width: 240px;
+  min-width: 280px;
+}
+
+.taskbar textarea {
+  min-height: 86px;
+  line-height: 1.4;
+  resize: vertical;
+}
+
+.taskbar-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-end;
 }
 
 .topbar-left,

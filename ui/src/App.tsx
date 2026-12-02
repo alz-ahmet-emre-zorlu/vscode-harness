@@ -625,15 +625,15 @@ export function App() {
     const groupRepos = repoKeys.slice(0, 2).join("+") || "core+bff";
     if (kind === "repo") {
       setNewTaskGoal(
-        `[repo:${firstRepo}] Amaç: ... | Kabul: build/test geçsin, konsol/HTTP hatası 0 olsun | Sınır: Diğer repolara dokunma.`
+        `[repo:${firstRepo}]\nAmaç: ...\nKabul: build/test geçsin, konsol/HTTP hatası 0 olsun.\nSınır: Diğer repolara dokunma.`
       );
     } else if (kind === "group") {
       setNewTaskGoal(
-        `[group:${groupRepos}] Amaç: ... | Kabul: kontrat ve testler geçsin, Sonar Major+ 0 olsun | Sınır: İlgisiz repolara dokunma.`
+        `[group:${groupRepos}]\nAmaç: ...\nKabul: kontrat ve testler geçsin, Sonar Major+ 0 olsun.\nSınır: İlgisiz repolara dokunma.`
       );
     } else {
       setNewTaskGoal(
-        `[project] Amaç: ... | Kabul: uçtan uca akış + browser + Sonar/Fortify gate geçsin | Sınır: Mevcut auth/chat akışı bozulmasın.`
+        `[project]\nAmaç: ...\nKabul: uçtan uca akış + browser + Sonar/Fortify gate geçsin.\nSınır: Mevcut auth/chat akışı bozulmasın.`
       );
     }
   }
@@ -816,19 +816,30 @@ export function App() {
       </header>
 
       <div className="taskbar">
-        <input
-          placeholder="New task goal (queues to VS Code @harness Copilot session)..."
+        <textarea
+          rows={4}
+          placeholder={"New task goal (queues to VS Code @harness Copilot session)...\n[repo:ui]\nAmaç: ...\nKabul: ...\nSınır: ..."}
           value={newTaskGoal}
           onChange={(e) => setNewTaskGoal(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter") queueTaskToVsCode();
+            if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+              queueTaskToVsCode();
+            }
           }}
         />
-        <button onClick={() => applyTaskTemplate("repo")}>Template: Repo</button>
-        <button onClick={() => applyTaskTemplate("group")}>Template: Group</button>
-        <button onClick={() => applyTaskTemplate("project")}>Template: Project</button>
-        <button onClick={queueTaskToVsCode}>Send Task to VS Code</button>
-        {taskNotice && <span className="pill ok">{taskNotice}</span>}
+        <div className="taskbar-actions">
+          <div className="row">
+            <button onClick={() => applyTaskTemplate("repo")}>Template: Repo</button>
+            <button onClick={() => applyTaskTemplate("group")}>Template: Group</button>
+            <button onClick={() => applyTaskTemplate("project")}>Template: Project</button>
+          </div>
+          <div className="row">
+            {taskNotice && <span className="pill ok">{taskNotice}</span>}
+            <button className="active" onClick={queueTaskToVsCode} title="Ctrl/Cmd + Enter">
+              Send Task to VS Code
+            </button>
+          </div>
+        </div>
       </div>
 
       {runs.some((r) => r.status === "RUNNING") && (
