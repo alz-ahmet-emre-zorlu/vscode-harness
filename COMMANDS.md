@@ -17,8 +17,8 @@ VS Code Chat panelinde (`Ctrl+Alt+I`) doğrudan kullanılır:
 | `@harness /browser [rotalar veya URL]` | Local Angular UI rotalarını Playwright (LDAP login destekli) ile kontrol eder; `http://...` verilirse VS Code içi Simple Browser'da açar. | `@harness /browser /chat /graph /admin` veya `@harness /browser http://localhost:4200` |
 | `@harness /memory [scope]` | Proje veya repo bazlı hafıza kayıtlarını listeler (`project`, `ui`, `bff`, `core` veya özel repo anahtarı). | `@harness /memory ui` |
 | `@harness /memory add <scope> \| <başlık> \| <içerik>` | Manuel hafıza kaydı ekler (Neo4j açıksa Neo4j'e, kapalıysa JSON kuyruğuna yazar). | `@harness /memory add bff \| Swagger \| /v3/api-docs aktif` |
-| `@harness /status` | En son DAG koşusunun durumunu özetler. | `@harness /status` |
-| `@harness /stop` | Aktif otonom koşuyu duraklatır (`PAUSED`). | `@harness /stop` |
+| `@harness /status` | Çalışan paralel koşuların tamamını (aktif koşu yoksa en son koşuyu) listeler. | `@harness /status` |
+| `@harness /stop [runId \| all]` | Tek aktif koşuyu, belirtilen `runId`'yi veya `all` ile tüm aktif koşuları duraklatır (`PAUSED`). | `@harness /stop` veya `@harness /stop all` |
 
 ---
 
@@ -50,6 +50,10 @@ Kabul: Postgres sorgusu -> Core Flask API -> BFF Swagger -> Angular /admin tablo
 Sınır: Postgres sadece read-only kullanılsın; mevcut /chat akışı bozulmasın.
 ```
 
+### Aynı Pencerede Paralel Çoklu Chat Kullanımı
+- **Chat Sekmesi 1:** `@harness /run [group:core+bff] ...` *(kapsam dışı `ui` düğümleri backend tarafından otomatik engellenir)*
+- **Chat Sekmesi 2:** `@harness /run [repo:ui] ...` *(aynı anda farklı repoda çalışır; iki koşu aynı repoya denk gelirse per-repo kilit sırayla yürütür; kontrat değişirse `Cross-run contract drift` uyarısı düşer)*
+
 ---
 
 ## 3. VS Code Command Palette Komutları (`Ctrl+Shift+P`)
@@ -64,7 +68,8 @@ Sınır: Postgres sadece read-only kullanılsın; mevcut /chat akışı bozulmas
 ## 4. Graph UI Görünümleri (`http://127.0.0.1:8765`)
 
 - **Üst Bar Görünümleri:** `Execution DAG` · `Architecture` · `Pipelines` (arama, 📌 pinleme, Chat Export import) · `Executions` (All/Passed/Failed/Running filtre, 10–15/sayfa, on-demand log) · `Diagnostics` (Backend, Neo4j, Playwright, VS Code Extension heartbeat, aktif MCP'ler, `SKILL.md` ve repo erişim durumu).
-- **Sağ Çekmece Sekmeleri:** `Inspector` · `False Positives` (Repo/Tool/Tip/URL filtreli read-only audit listesi) · `Memory` · `Project` (Proje tipi, business açıklaması, high-level tag/guardrail + repo bazlı `devUrl`, Sonar/Fortify aç-kapa + `Auto-Extract Info`).
+- **Çoklu Koşu Çubuğu:** Birden fazla paralel koşu aktifken üstte **`Active Parallel Runs`** butonları çıkar; tek tıkla koşular arasında geçiş yapılır.
+- **Sağ Çekmece Sekmeleri:** `Inspector` (cross-run kontrat uyarıları, gate bulguları, diff, on-demand log) · `False Positives` (Repo/Tool/Tip/URL filtreli read-only audit listesi) · `Memory` · `Project` (Proje tipi, business açıklaması, high-level tag/guardrail + repo bazlı `devUrl`, Sonar/Fortify aç-kapa + `Auto-Extract Info`).
 
 ---
 

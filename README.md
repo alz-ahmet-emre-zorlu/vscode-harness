@@ -1,26 +1,20 @@
 # VS Code Autonomous Harness
 
-Multi-repo (UI, BFF, Core, Neo4j + PostgreSQL) projeler için VS Code Copilot (`vscode.lm`) üzerinden çalışan otonom DAG orkestratörü, kapsamlı hafıza yöneticisi, canlı React Flow graf arayüzü ve headless tarayıcı doğrulayıcısı.
+Çoklu-repo (veya tek-repo) projeler için VS Code Copilot (`vscode.lm`) üzerinden çalışan otonom DAG orkestratörü, proje/repo kapsamlı Neo4j hafıza yöneticisi, canlı React Flow graf arayüzü, dinamik MCP güvenlik/kalite kapıları ve headless tarayıcı doğrulayıcısı.
 
 > Ekstra OpenAI/Anthropic HTTP API endpoint'i gerektirmez; doğrudan VS Code içindeki Copilot Chat (`vscode.lm`) oturumunu **max 1–2 eşzamanlı istek** ve **200k input (`160k` soft cap) / 32k output** sınırları içinde kullanır.
 
 ---
 
-## Mimari ve Varsayılan Hedef Stack (`architecture.manifest.json`)
+## Öne Çıkan Özellikler
 
-- **UI**: Angular 22, Node `26.13.1` (LDAP login, chat, dependency graph, admin paneli)
-- **BFF**: Java 25, Spring Boot `4.1.3` (Core ↔ UI router, Swagger/OpenAPI)
-- **Core**: Python `3.14` (yerel venv `3.11`), Flask API, LLM/embeddings/chat completion, LangGraph + custom Langfuse
-- **Veritabanları**: Neo4j `5.26` (graf ve bağımlılıklar) + PostgreSQL (loglar, chat detayları, kullanım)
+- **Esnek 1..N Repo Topolojisi & Otomatik Keşif (`@harness /init`):** Sabit `ui/bff/core` zorunluluğu olmadan 1, 2 veya N repoyla çalışır. `AGENTS.md`, `SKILL.md`, `DESIGN.md`, `package.json`, `pom.xml`/`build.gradle`, `pyproject.toml`, `sonar-project.properties`, `application.yml`, `angular.json` ve `.env.example` (yalnızca anahtar isimleri) otomatik okunur.
+- **Akıllı Hafıza Yönetimi (Neo4j 5.26 + Offline JSON Auto-Flush):** Hafıza `project` ve repo anahtarlarına göre izole edilir. Node bitişlerinde ekstra LLM çağrısı olmadan otomatik hafıza çıkarılır; Neo4j kapalıyken `.harness/memory.json`'a yazılan kayıtlar Neo4j açıldığında otomatik senkronize edilir.
+- **Dinamik MCP Keşfi & Güvenlik Kapıları (Sonar / Fortify):** Çalışma anında `vscode.lm.tools` üzerinden aktif MCP'ler bulunur (fallback: `vscode.languages.getDiagnostics()` + CLI). Sonar Major+ / Quality Gate bulguları çözülüp regresyon doğrulaması tekrarlanır; read-only Fortify ve Sonar false-positive'leri gerekçe ve URL ile **False Positives** raporuna kaydedilir. Repo bazlı `enabled` ve `changed_files_only` kapsamı ile büyük legacy yığınlarına takılmaz.
+- **Paralel Çoklu Chat & Repo Kilidi:** Tek VS Code penceresindeki farklı chat sekmeleri (ör. Chat 1 `[group:core+bff]` + Chat 2 `[repo:ui]`) ortak `ConcurrencyGate`'i paylaşır; sert kapsam kilidi, per-repo yazma kilidi ve koşular arası kontrat uyarısı (`Cross-run contract drift`) ile güvenle paralel çalışır.
+- **Git Bağımsız Pipelines, Sayfalı Executions & Tail-First `/absorb`:** Arama/pinleme destekli Pipelines, filtreli/sayfalı Executions (on-demand loglar), canlı Diagnostics ekranı ve eski Copilot sohbetlerinin son kısmını Neo4j hafızası + Pipeline'a çeviren `@harness /absorb` komutu.
 
-### Bileşenler
-1. **Python Backend (`backend/`)**: FastAPI + WebSocket (`http://127.0.0.1:8765`)
-   - `DagEngine`: Bağımlılık çözümleme, self-healing retry (`maxRetries`), manuel prompt müdahalesi ve `core`/`db` kontratı değiştiğinde `bff`/`ui` node'larını otomatik `INVALIDATED` işaretleme.
-   - `MemoryStore`: Neo4j `5.26` üzerinde `project`, `ui`, `bff`, `core` kapsamlı hafıza ve `DagRun`/`DagNode` kaydı (Neo4j kapalıysa otomatik `.harness\memory.json` fallback'i).
-   - `HierarchicalContextBuilder`: İlgisiz repo kodlarını gizleyip yalnızca proje hafızası + ilgili kontrat + hedef repo bağlamını `160k` soft cap içinde toplar.
-   - `Verifier` & `BrowserInspector`: Repo build/test komutlarını çalıştırır; Playwright kuruluysa local Angular rotalarını (`/chat`, `/graph`, `/admin`) LDAP ile login olup tarayıcıda kontrol eder.
-2. **React Flow Canlı Graph UI (`ui/`)**: Çift katmanlı canlı graf (**Execution DAG** + **Architecture**), tıklanabilir Node Inspector (loglar, diff, browser sonucu, manuel override/retry, pause/resume) ve scoped Memory sekmesi.
-3. **İnce VS Code Extension (`extension/`)**: `@harness` Chat Participant (`/run`, `/browser`, `/memory`, `/status`, `/stop`), `ConcurrencyGate` (sert 1–2 eşzamanlı istek limiti) ve Webview paneli.
+Detaylı komut listesi için [COMMANDS.md](./COMMANDS.md), mimari kararlar için [AGENTS.md](./AGENTS.md) dosyalarına bakın.
 
 ---
 
@@ -42,12 +36,9 @@ cd vscode-harness
 Copy-Item .env.example .env
 ```
 
-1. `.env` dosyasını açıp ortamınıza göre düzenleyin:
-   - `HARNESS_UI_URL=http://localhost:4200`
-   - `HARNESS_LDAP_USER` ve `HARNESS_LDAP_PASS` (tarayıcı doğrulaması için test kullanıcısı)
-   - Neo4j kullanacaksanız `NEO4J_URI=bolt://localhost:7687`, `NEO4J_USER=neo4j`, `NEO4J_PASSWORD=...`
-   - PostgreSQL read-only bağlantısı varsa `POSTGRES_RO_URI=...`
-2. `architecture.manifest.json` içinde `repos.ui.path`, `repos.bff.path`, `repos.core.path` yollarını (örn. `..\ui`, `..\bff`, `..\core` veya tam Windows yolları `C:\Projects\...`) ve varsa `verifyCommands` / `auth` CSS seçicilerini kendi projelerinize göre güncelleyin.
+1. `.env` dosyasını açıp ortamınıza göre düzenleyin (`HARNESS_UI_URL`, `HARNESS_LDAP_USER`/`PASS`, varsa `NEO4J_URI`/`NEO4J_PASSWORD` ve `POSTGRES_RO_URI`).
+2. `architecture.manifest.json` içinde repo yollarını (`..\ui`, `..\bff`, `..\core` veya tam Windows yolları) güncelleyin veya VS Code'da `@harness /init` → `@harness /init apply` ile otomatik doldurun.
+3. Önyüzdeki **Project** sekmesinden proje tipi, business açıklaması, high-level tag'ler ve her repo için ayrı `devUrl`, Sonar/Fortify URL ve aç/kapa ayarlarını düzenleyebilirsiniz.
 
 ---
 
@@ -62,8 +53,6 @@ cd C:\neo4j-community-5.26
 .\bin\neo4j.bat console
 ```
 
-Varsayılan Bolt adresi `bolt://localhost:7687` olarak `.env` içindeki `NEO4J_URI` ile eşleşir.
-
 ---
 
 ## Adım 3 — Python Backend Kurulumu, Testi ve Başlatılması (PowerShell)
@@ -74,7 +63,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
-> **Not:** PowerShell `running scripts is disabled on this system` hatası verirse aynı pencerede sadece geçerli oturum için şu komutu çalıştırıp tekrar aktifleştirin:
+> **Not:** PowerShell `running scripts is disabled on this system` hatası verirse aynı pencerede şu komutu çalıştırıp tekrar aktifleştirin:
 > ```powershell
 > Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 > .\.venv\Scripts\Activate.ps1
@@ -88,14 +77,12 @@ pytest -v
 uvicorn harness.server:app --host 127.0.0.1 --port 8765 --reload
 ```
 
-*(Opsiyonel — Local Angular UI'da tarayıcı testi ve ekran görüntüsü almak için)* aynı `.venv` içinde Playwright ekleyin:
+*(Opsiyonel — Local UI'da tarayıcı testi ve ekran görüntüsü almak için)* aynı `.venv` içinde Playwright ekleyin:
 
 ```powershell
 pip install -e ".[browser]"
 playwright install chromium
 ```
-
-Bu terminal penceresini backend açık kalacak şekilde bırakın.
 
 ---
 
@@ -109,13 +96,11 @@ npm install
 npm run build
 ```
 
-`ui\dist` oluşturulduğunda çalışan Python backend arayüzü otomatik olarak **`http://127.0.0.1:8765`** adresinden sunar (hem tarayıcıdan hem VS Code Webview içinden erişilir).
+`ui\dist` oluşturulduğunda çalışan Python backend arayüzü otomatik olarak **`http://127.0.0.1:8765`** adresinden sunar.
 
 ---
 
 ## Adım 5 — VS Code Eklentisini Derle ve VS Code'a Ekle (PowerShell)
-
-Önce TypeScript eklentisini derleyin:
 
 ```powershell
 cd C:\Projects\vscode-harness\extension
@@ -123,17 +108,15 @@ npm install
 npm run compile
 ```
 
-Ardından aşağıdaki iki yöntemden birini seçin:
-
 ### Yöntem A — Kalıcı Kurulum (`.vsix` paketi ile, önerilen)
 
 ```powershell
 cd C:\Projects\vscode-harness\extension
 npx --yes @vscode/vsce package
-code --install-extension .\vscode-harness-0.1.0.vsix
+code --install-extension .\vscode-harness-0.2.0.vsix
 ```
 
-VS Code içinden `Ctrl+Shift+P` → **`Developer: Reload Window`** çalıştırın. Artık eklenti tüm VS Code pencerelerinizde kalıcı olarak yüklüdür.
+VS Code içinden `Ctrl+Shift+P` → **`Developer: Reload Window`** çalıştırın.
 
 ### Yöntem B — Geliştirme / Debug Modu (`F5`)
 
@@ -146,9 +129,9 @@ Açılan VS Code penceresinde **`F5`** tuşuna basarak **Extension Development H
 
 ---
 
-## Adım 6 — Multi-Root Workspace Kurulumu ve Günlük Kullanım
+## Adım 6 — Multi-Root Workspace ve Günlük Kullanım
 
-3 reponuzu (`ui`, `bff`, `core`) tek VS Code penceresinde görmek için bir `project.code-workspace` dosyası oluşturup açabilirsiniz:
+Repolarınızı (`ui`, `bff`, `core` veya kendi repo adlarınız) tek VS Code penceresinde açmak için bir `project.code-workspace` dosyası oluşturun:
 
 ```json
 {
@@ -160,40 +143,9 @@ Açılan VS Code penceresinde **`F5`** tuşuna basarak **Extension Development H
 }
 ```
 
-> Klasör adlarının `ui`, `bff`, `core` olması, eklentinin dosya değişikliklerini doğru repoya yazmasını sağlar.
-
-### Önerilen VS Code Ayarları (`Ctrl+,` → `vscodeHarness`)
-- `vscodeHarness.backendUrl`: `http://127.0.0.1:8765`
-- `vscodeHarness.maxConcurrentRequests`: `1` *(sistem sert olarak `[1, 2]` aralığına sınırlar; 3. eşzamanlı istek hatasını önler)*
-- `vscodeHarness.inputTokenSoftCap`: `160000` *(200k limit içinde güvenli tampon)*
-- `vscodeHarness.maxOutputTokens`: `32000`
-- `vscodeHarness.modelFamily`: Boş bırakılırsa aktif ilk Copilot modeli seçilir (isteğe bağlı model ailesi yazılabilir)
-
-### Copilot Chat Komutları (`@harness`)
-VS Code Chat panelini açın (`Ctrl+Alt+I`) ve şu komutları kullanın:
-
-- **Otonom DAG başlatma (bitene kadar devam eder):**
-  ```text
-  @harness /run Angular dependency graph sayfasını React Flow ile interaktif hale getir ve localde browser ile doğrula
-  ```
-- **Local UI'ı Playwright ile kontrol etme (LDAP login + console/HTTP hata taraması):**
-  ```text
-  @harness /browser /chat /graph /admin
-  ```
-- **Proje ve repo bazlı hafızayı yönetme:**
-  ```text
-  @harness /memory
-  @harness /memory ui
-  @harness /memory add ui | Graph | Dependency graph sayfasında @xyflow/react wrapper kullanılıyor
-  @harness /memory add core | LangGraph | Custom Langfuse trace ID header x-trace-id zorunlu
-  ```
-- **Aktif koşuyu kontrol etme veya duraklatma:**
-  ```text
-  @harness /status
-  @harness /stop
-  ```
-
-### Canlı Graph Panelini Açma
-- VS Code içinde: `Ctrl+Shift+P` → **`Harness: Open Live Execution Graph`**
-- Tarayıcıda: **`http://127.0.0.1:8765`**
-- Panel üzerinden **Execution DAG** / **Architecture** görünümleri arasında geçebilir, herhangi bir node'a tıklayıp log/diff/browser çıktısını inceleyebilir, **Pause/Resume** veya **Override & Queue Node** ile manuel yönlendirme yapabilirsiniz.
+### Temel Kullanım
+- Repo keşfi: `@harness /init` → `@harness /init apply`
+- Tek repo / grup / proje görevi: `@harness /run [repo:ui] ...` veya `@harness /run [group:core+bff] ...`
+- Eski sohbetten hafıza + pipeline çıkarımı: `@harness /absorb`
+- Canlı UI & Diagnostics: `Ctrl+Shift+P` → **`Harness: Open Live Execution Graph`** veya tarayıcıda **`http://127.0.0.1:8765`**
+- Tüm komutlar ve görev şablonları: [COMMANDS.md](./COMMANDS.md)

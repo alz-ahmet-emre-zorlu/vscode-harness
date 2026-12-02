@@ -32,6 +32,10 @@ Kurumsal ortamlarda birden fazla repodan (**ör. Angular 22 UI, Java 25 / Spring
 6. **Git Bağımsız Pipelines & Sayfalı Executions + Tail-First `/absorb`:**
    - `.harness/pipelines.json` ve `.harness/runs/*.json` git reposu olmadan çalışır.
    - `/absorb` komutu eski sohbetin **son kısmına** (son karar ve kalan işlere) odaklanır; kullanıcı konu belirtirse ilgili bölümleri süzer.
+7. **Tek Pencerede Paralel Çoklu-Chat Güvenliği:**
+   - Aynı VS Code penceresindeki paralel `@harness` sohbetleri tekil `ConcurrencyGate`'i paylaşır (Copilot eşzamanlı istek sınırı korunur) ve `activeRuns` haritasıyla bağımsız yönetilir.
+   - `[repo:x]` ve `[group:x+y]` etiketleri backend'de sert `allowed_repos` kısıtına çevrilir; aynı repoyu hedefleyen iki koşu `next_ready_with_locks` ile sıraya alınır (`waiting_on_lock`).
+   - Upstream kontrat değiştiğinde diğer aktif koşulara `Cross-run contract drift` uyarısı ve `INVALIDATED` işareti yayılır; `resolveWorkspaceFolder` çoklu workspace'te eşleşmeyen repoda sessizce ilk klasöre yazmaz.
 
 ---
 
