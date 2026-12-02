@@ -38,6 +38,11 @@ Kurumsal ortamlarda birden fazla repodan (**ör. Angular 22 UI, Java 25 / Spring
    - Upstream kontrat değiştiğinde diğer aktif koşulara `Cross-run contract drift` uyarısı ve `INVALIDATED` işareti yayılır; `resolveWorkspaceFolder` çoklu workspace'te eşleşmeyen repoda sessizce ilk klasöre yazmaz.
 8. **Fork-Güvenli Yerel Konfigürasyon İzolasyonu:**
    - `architecture.manifest.json` git takibindeki şablondur; `HARNESS_MANIFEST_PATH` açıkça verilmedikçe `load_settings()` varsa `architecture.manifest.local.json` dosyasını okur ve tüm UI/API/`@harness /init apply` yazımları `.gitignore` içindeki `architecture.manifest.local.json`'a yapılır (`.harness/pipelines.json` da git takibi dışındadır). Böylece fork'larda `upstream/main` güncellemesi yerel ayarları bozmaz ve PR'lara sızmaz.
+9. **Hibrit Model Seçimi & Global Copilot Talimat Fallback'i:**
+   - `CopilotLlmClient` tüm `vscode.lm.selectChatModels({})` sağlayıcılarını (custom/enterprise modeller dahil) destekler; varsayılan olarak aktif Chat picker modelini (`request.model`) izler ve `vscodeHarness.pinnedModelId` (`Harness: Select Model`) ile sabitlenebilir. Model nesnesi istek ömrü dışında tutulmaz, yalnızca metin metadata'sı Diagnostics'e aktarılır.
+   - Proje veya repoda `.github/copilot-instructions.md` yoksa `find_global_copilot_instructions` kullanıcı düzeyindeki global VS Code / `~/.copilot` talimatlarını otomatik bağlama ve Diagnostics'e ekler.
+10. **Özelleştirilebilir Görev Şablonları & Kontrat-Odaklı Architecture:**
+   - `manifest.project.taskTemplates` görev çubuğu şablonlarını config üzerinden yönetir; `discover_dependencies_from_repos` (`@harness /init dep scan`) ve `POST /api/manifest/dependencies` dış bağımlılıkları (`db2`, `redis` vb.) okuyup Architecture grafında bağlı oldukları reponun üst/alt eksenine hizalar.
 
 ---
 

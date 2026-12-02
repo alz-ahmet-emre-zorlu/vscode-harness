@@ -99,16 +99,131 @@ interface ArchFlowNodeData extends Record<string, unknown> {
 function ArchitectureNodeCard({ data }: NodeProps<Node<ArchFlowNodeData>>) {
   return (
     <div className={`dag-node ${data.activeCount > 0 ? "status-RUNNING" : "status-DONE"}`}>
-      <Handle type="target" position={Position.Left} />
+      <Handle id="in-left" type="target" position={Position.Left} />
+      <Handle id="in-top" type="target" position={Position.Top} />
+      <Handle id="out-top" type="source" position={Position.Top} />
+      <Handle id="in-bottom" type="target" position={Position.Bottom} />
+      <Handle id="out-bottom" type="source" position={Position.Bottom} />
       <div className="node-meta">
         <span>{data.role}</span>
         <span>{data.activeCount > 0 ? `${data.activeCount} active` : "ready"}</span>
       </div>
       <div className="node-title">{data.label}</div>
       <div className="node-sub">{data.stack}</div>
-      <Handle type="source" position={Position.Right} />
+      <Handle id="out-right" type="source" position={Position.Right} />
     </div>
   );
+}
+
+function computeArchitectureLayout(
+  manifest: Manifest,
+  activeByRepo: Map<string, number>
+): { flowNodes: Node[]; flowEdges: Edge[] } {
+  const repoEntries = Object.entries(manifest.repos);
+  const dbEntries = Object.entries(manifest.databases);
+  const posMap: Record<string, { x: number; y: number }> = {};
+  const REPO_Y = 260;
+  const TOP_Y = 40;
+  const BOTTOM_Y = 480;
+
+  const nodes: Node[] = repoEntries.map(([key, cfg], idx) => {
+    const pos = { x: 60 + idx * 420, y: REPO_Y };
+    posMap[key] = pos;
+    return {
+      id: key,
+      type: "archNode",
+      position: pos,
+      data: {
+        label: cfg.label,
+        stack: cfg.stack,
+        role: key.toUpperCase(),
+        activeCount: activeByRepo.get(key) ?? 0,
+      },
+    };
+  });
+
+  const slotCounts = new Map<number, number>();
+  let fallbackDbIdx = 0;
+
+  for (const [key, cfg] of dbEntries) {
+    const id = `db.${key}`;
+    const connectedRepos = manifest.contracts
+      .filter((c) => c.from === id || c.to === id)
+      .map((c) => (c.from === id ? c.to : c.from))
+      .filter((target) => posMap[target]);
+
+    let x: number;
+    let y: number;
+    if (connectedRepos.length > 0) {
+      const avgX =
+        connectedRepos.reduce((sum, rk) => sum + posMap[rk].x, 0) / connectedRepos.length;
+      const anchorSlot = Math.round((avgX - 60) / 420);
+      const count = slotCounts.get(anchorSlot) ?? 0;
+      slotCounts.set(anchorSlot, count + 1);
+      // First connected store goes directly above anchor repo, second directly below.
+      const placeTop = count % 2 === 0;
+      const horizTier = Math.floor(count / 2);
+      const offsetX = horizTier === 0 ? 0 : (horizTier % 2 === 1 ? 1 : -1) * Math.ceil(horizTier / 2) * 260;
+      x = avgX + offsetX;
+      y = placeTop ? TOP_Y : BOTTOM_Y;
+    } else {
+      x = 60 + fallbackDbIdx * 300;
+      y = BOTTOM_Y;
+      fallbackDbIdx += 1;
+    }
+
+    posMap[id] = { x, y };
+    nodes.push({
+      id,
+      type: "archNode",
+      position: { x, y },
+      data: {
+        label: cfg.label,
+        stack: cfg.role,
+        role: "DEP",
+        activeCount: activeByRepo.get(id) ?? 0,
+      },
+    });
+  }
+
+  const edges: Edge[] = manifest.contracts.map((c, idx) => {
+    const srcPos = posMap[c.from];
+    const tgtPos = posMap[c.to];
+    let sourceHandle = "out-right";
+    let targetHandle = "in-left";
+    if (srcPos && tgtPos) {
+      const dy = tgtPos.y - srcPos.y;
+      if (dy > 80) {
+        sourceHandle = "out-bottom";
+        targetHandle = "in-top";
+      } else if (dy < -80) {
+        sourceHandle = "out-top";
+        targetHandle = "in-bottom";
+      }
+    }
+    return {
+      id: `contract-${idx}`,
+      type: "smoothstep",
+      source: c.from,
+      target: c.to,
+      sourceHandle,
+      targetHandle,
+      label: c.description,
+      animated: true,
+      markerEnd: { type: MarkerType.ArrowClosed },
+      labelStyle: { fill: "#e2e8f0", fontSize: 11, fontWeight: 500 },
+      labelBgStyle: {
+        fill: "#0f172a",
+        fillOpacity: 0.94,
+        stroke: "#334155",
+        strokeWidth: 1,
+      },
+      labelBgPadding: [8, 4] as [number, number],
+      labelBgBorderRadius: 6,
+    };
+  });
+
+  return { flowNodes: nodes, flowEdges: edges };
 }
 
 const nodeTypes = {
@@ -218,7 +333,25 @@ export function App() {
   const [projBizDesc, setProjBizDesc] = useState("");
   const [projTagsText, setProjTagsText] = useState("");
   const [projCustom, setProjCustom] = useState("");
+  const [tplRepo, setTplRepo] = useState(
+    "[repo:{repo}]\nAmaç: ...\nKabul: build/test geçsin, konsol/HTTP hatası 0 olsun.\nSınır: Diğer repolara dokunma."
+  );
+  const [tplGroup, setTplGroup] = useState(
+    "[group:{group}]\nAmaç: ...\nKabul: kontrat ve testler geçsin, Sonar Major+ 0 olsun.\nSınır: İlgisiz repolara dokunma."
+  );
+  const [tplProject, setTplProject] = useState(
+    "[project]\nAmaç: ...\nKabul: uçtan uca akış + browser + Sonar/Fortify gate geçsin.\nSınır: Mevcut auth/chat akışı bozulmasın."
+  );
   const [projNotice, setProjNotice] = useState("");
+
+  const [depKey, setDepKey] = useState("");
+  const [depLabel, setDepLabel] = useState("");
+  const [depRepo, setDepRepo] = useState("");
+  const [depDesc, setDepDesc] = useState("");
+  const [depNotice, setDepNotice] = useState("");
+
+  const [toolFilterCat, setToolFilterCat] = useState<"all" | "sonar" | "fortify" | "standards" | "other">("all");
+  const [toolSearch, setToolSearch] = useState("");
 
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
   const [memoryScope, setMemoryScope] = useState<MemoryScope>("all");
@@ -338,6 +471,11 @@ export function App() {
     setProjBizDesc(manifest.project.businessDescription ?? "");
     setProjTagsText((manifest.project.tags ?? []).join(", "));
     setProjCustom(manifest.project.customInstructions ?? "");
+    if (manifest.project.taskTemplates) {
+      setTplRepo(manifest.project.taskTemplates.repo);
+      setTplGroup(manifest.project.taskTemplates.group);
+      setTplProject(manifest.project.taskTemplates.project);
+    }
 
     const nextRepoEdits: Record<
       string,
@@ -425,46 +563,7 @@ export function App() {
           activeByRepo.set(n.repo, (activeByRepo.get(n.repo) ?? 0) + 1);
         }
       }
-
-      const repoEntries = Object.entries(manifest.repos);
-      const dbEntries = Object.entries(manifest.databases);
-      const nodes: Node[] = [
-        ...repoEntries.map(([key, cfg], idx) => ({
-          id: key,
-          type: "archNode",
-          position: { x: 40 + idx * 300, y: 140 },
-          data: {
-            label: cfg.label,
-            stack: cfg.stack,
-            role: key.toUpperCase(),
-            activeCount: activeByRepo.get(key) ?? 0,
-          },
-        })),
-        ...dbEntries.map(([key, cfg], idx) => {
-          const id = `db.${key}`;
-          return {
-            id,
-            type: "archNode",
-            position: { x: 40 + repoEntries.length * 300, y: 50 + idx * 170 },
-            data: {
-              label: cfg.label,
-              stack: cfg.role,
-              role: "DB",
-              activeCount: activeByRepo.get(id) ?? 0,
-            },
-          };
-        }),
-      ];
-
-      const edges: Edge[] = manifest.contracts.map((c, idx) => ({
-        id: `contract-${idx}`,
-        source: c.from,
-        target: c.to,
-        label: c.description,
-        animated: true,
-        markerEnd: { type: MarkerType.ArrowClosed },
-      }));
-      return { flowNodes: nodes, flowEdges: edges };
+      return computeArchitectureLayout(manifest, activeByRepo);
     }
 
     if (!activeRun) {
@@ -701,18 +800,15 @@ export function App() {
   function applyTaskTemplate(kind: "project" | "group" | "repo") {
     const firstRepo = repoKeys[0] ?? "ui";
     const groupRepos = repoKeys.slice(0, 2).join("+") || "core+bff";
+    const configured = manifest?.project?.taskTemplates;
     if (kind === "repo") {
-      setNewTaskGoal(
-        `[repo:${firstRepo}]\nAmaç: ...\nKabul: build/test geçsin, konsol/HTTP hatası 0 olsun.\nSınır: Diğer repolara dokunma.`
-      );
+      const raw = configured?.repo ?? tplRepo;
+      setNewTaskGoal(raw.replaceAll("{repo}", firstRepo));
     } else if (kind === "group") {
-      setNewTaskGoal(
-        `[group:${groupRepos}]\nAmaç: ...\nKabul: kontrat ve testler geçsin, Sonar Major+ 0 olsun.\nSınır: İlgisiz repolara dokunma.`
-      );
+      const raw = configured?.group ?? tplGroup;
+      setNewTaskGoal(raw.replaceAll("{group}", groupRepos));
     } else {
-      setNewTaskGoal(
-        `[project]\nAmaç: ...\nKabul: uçtan uca akış + browser + Sonar/Fortify gate geçsin.\nSınır: Mevcut auth/chat akışı bozulmasın.`
-      );
+      setNewTaskGoal(configured?.project ?? tplProject);
     }
   }
 
@@ -725,11 +821,19 @@ export function App() {
         body = { exported_chat_json: maybeJson };
       } else if (
         maybeJson &&
-        (Array.isArray(maybeJson.memories) || Array.isArray(maybeJson.pipelines))
+        (Array.isArray(maybeJson.memories) ||
+          Array.isArray(maybeJson.pipelines) ||
+          (maybeJson.databases && typeof maybeJson.databases === "object") ||
+          Array.isArray(maybeJson.contracts))
       ) {
         body = {
           memories: Array.isArray(maybeJson.memories) ? maybeJson.memories : [],
           pipelines: Array.isArray(maybeJson.pipelines) ? maybeJson.pipelines : [],
+          databases:
+            maybeJson.databases && typeof maybeJson.databases === "object"
+              ? maybeJson.databases
+              : {},
+          contracts: Array.isArray(maybeJson.contracts) ? maybeJson.contracts : [],
         };
       }
     } catch {
@@ -744,7 +848,8 @@ export function App() {
       const data = await res.json();
       setChatImportText("");
       setImportNotice(
-        `Imported ${data.memories_saved} memory + ${data.pipelines_created} pipeline`
+        `Imported ${data.memories_saved} memory + ${data.pipelines_created} pipeline` +
+          (data.dependencies_added ? ` + ${data.dependencies_added} dep` : "")
       );
       fetchPipelines(pipelineSearch).catch(() => {});
       fetchMemories(memoryScope).catch(() => {});
@@ -767,12 +872,73 @@ export function App() {
         businessDescription: projBizDesc.trim(),
         tags,
         customInstructions: projCustom.trim(),
+        taskTemplates: {
+          repo: tplRepo,
+          group: tplGroup,
+          project: tplProject,
+        },
       }),
     });
     if (res.ok) {
       setManifest(await res.json());
       setProjNotice("Saved");
       setTimeout(() => setProjNotice(""), 2500);
+    }
+  }
+
+  async function discoverDependenciesNow() {
+    setDepNotice("Scanning repos for dependencies...");
+    const res = await fetch(`${apiBase}/api/manifest/dependencies/discover`, {
+      method: "POST",
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setManifest(data.manifest);
+      setDepNotice(
+        data.added_databases?.length || data.added_contracts
+          ? `Added ${data.added_databases?.join(", ") || "contracts"} (+${data.added_contracts} edge)`
+          : "No new dependencies detected"
+      );
+      setTimeout(() => setDepNotice(""), 4000);
+    }
+  }
+
+  async function addManualDependency() {
+    const k = depKey.trim();
+    if (!k) return;
+    const targets = depRepo
+      .split(/[,\s+]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const res = await fetch(`${apiBase}/api/manifest/dependencies`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        key: k,
+        label: depLabel.trim() || k.toUpperCase(),
+        role: depDesc.trim() || `${k.toUpperCase()} dependency`,
+        connected_repos: targets,
+        contract_description: depDesc.trim(),
+      }),
+    });
+    if (res.ok) {
+      setManifest(await res.json());
+      setDepKey("");
+      setDepLabel("");
+      setDepDesc("");
+      setDepNotice(`Saved dependency ${k}`);
+      setTimeout(() => setDepNotice(""), 3000);
+    }
+  }
+
+  async function removeDependency(key: string) {
+    const res = await fetch(`${apiBase}/api/manifest/dependencies/${encodeURIComponent(key)}`, {
+      method: "DELETE",
+    });
+    if (res.ok) {
+      setManifest(await res.json());
+      setDepNotice(`Removed ${key}`);
+      setTimeout(() => setDepNotice(""), 2500);
     }
   }
 
@@ -1224,54 +1390,11 @@ export function App() {
                         Model: {diagnostics.vscode.heartbeat?.copilot_model || "Not reported yet"}
                       </strong>
                       <span className="node-sub">
-                        Concurrency cap: {diagnostics.vscode.heartbeat?.max_concurrent_requests ?? "-"}{" "}
-                        · Soft cap: {diagnostics.vscode.heartbeat?.input_token_soft_cap ?? "-"}
+                        Source: {diagnostics.vscode.heartbeat?.model_source ?? "auto"} · Models:{" "}
+                        {diagnostics.vscode.heartbeat?.available_models?.length ?? "-"} · Cap:{" "}
+                        {diagnostics.vscode.heartbeat?.max_concurrent_requests ?? "-"}
                       </span>
                     </div>
-                  </div>
-
-                  <div className="card col">
-                    <h4 className="section-title">Discovered VS Code MCP Tools &amp; Gate Fallbacks</h4>
-                    <div className="row">
-                      <span
-                        className={`pill ${diagnostics.gates_summary.sonar_mcp_active ? "ok" : "warn"}`}
-                      >
-                        Sonar MCP: {diagnostics.gates_summary.sonar_mcp_active ? "ACTIVE" : "FALLBACK"}
-                      </span>
-                      <span
-                        className={`pill ${diagnostics.gates_summary.fortify_mcp_active ? "ok" : "warn"}`}
-                      >
-                        Fortify MCP:{" "}
-                        {diagnostics.gates_summary.fortify_mcp_active ? "ACTIVE (RO)" : "FALLBACK"}
-                      </span>
-                      <span
-                        className={`pill ${
-                          diagnostics.gates_summary.standards_mcp_active ? "ok" : "warn"
-                        }`}
-                      >
-                        Standards MCP:{" "}
-                        {diagnostics.gates_summary.standards_mcp_active ? "ACTIVE" : "FALLBACK"}
-                      </span>
-                      <span className="pill">
-                        Fallback: {diagnostics.gates_summary.fallback_mode}
-                      </span>
-                    </div>
-                    {diagnostics.vscode.heartbeat?.discovered_tools?.length ? (
-                      <div className="col">
-                        {diagnostics.vscode.heartbeat.discovered_tools.map((t) => (
-                          <div key={t.name} className="row">
-                            <span className="badge RUNNING">{t.category}</span>
-                            <strong>{t.name}</strong>
-                            <span className="node-sub">{t.description}</span>
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <span className="node-sub">
-                        No VS Code MCP heartbeat received yet. Open VS Code with the extension active
-                        or run "Harness: Refresh Diagnostics to Backend".
-                      </span>
-                    )}
                   </div>
 
                   <div className="grid-cards">
@@ -1309,6 +1432,125 @@ export function App() {
                         </div>
                       ))}
                     </div>
+                  </div>
+
+                  <div className="card col">
+                    <h4 className="section-title">Discovered VS Code MCP Tools &amp; Gate Fallbacks</h4>
+                    <div className="row">
+                      <span
+                        className={`pill ${diagnostics.gates_summary.sonar_mcp_active ? "ok" : "warn"}`}
+                      >
+                        Sonar MCP: {diagnostics.gates_summary.sonar_mcp_active ? "ACTIVE" : "FALLBACK"}
+                      </span>
+                      <span
+                        className={`pill ${diagnostics.gates_summary.fortify_mcp_active ? "ok" : "warn"}`}
+                      >
+                        Fortify MCP:{" "}
+                        {diagnostics.gates_summary.fortify_mcp_active ? "ACTIVE (RO)" : "FALLBACK"}
+                      </span>
+                      <span
+                        className={`pill ${
+                          diagnostics.gates_summary.standards_mcp_active ? "ok" : "warn"
+                        }`}
+                      >
+                        Standards MCP:{" "}
+                        {diagnostics.gates_summary.standards_mcp_active ? "ACTIVE" : "FALLBACK"}
+                      </span>
+                      <span className="pill">
+                        Fallback: {diagnostics.gates_summary.fallback_mode}
+                      </span>
+                    </div>
+                    {diagnostics.vscode.heartbeat?.discovered_tools?.length ? (() => {
+                      const allTools = diagnostics.vscode.heartbeat.discovered_tools;
+                      const counts: Record<string, number> = {
+                        all: allTools.length,
+                        sonar: allTools.filter((t) => t.category === "sonar").length,
+                        fortify: allTools.filter((t) => t.category === "fortify").length,
+                        standards: allTools.filter((t) => t.category === "standards").length,
+                        other: allTools.filter(
+                          (t) => !["sonar", "fortify", "standards"].includes(t.category)
+                        ).length,
+                      };
+                      const needle = toolSearch.trim().toLowerCase();
+                      const filtered = allTools.filter((t) => {
+                        const cat = ["sonar", "fortify", "standards"].includes(t.category)
+                          ? t.category
+                          : "other";
+                        if (toolFilterCat !== "all" && cat !== toolFilterCat) return false;
+                        if (!needle) return true;
+                        return (
+                          t.name.toLowerCase().includes(needle) ||
+                          t.description.toLowerCase().includes(needle)
+                        );
+                      });
+                      const groups: Array<"sonar" | "fortify" | "standards" | "other"> = [
+                        "sonar",
+                        "fortify",
+                        "standards",
+                        "other",
+                      ];
+                      return (
+                        <div className="col">
+                          <div className="row" style={{ justifyContent: "space-between" }}>
+                            <div className="row">
+                              {(["all", "sonar", "fortify", "standards", "other"] as const).map(
+                                (cat) => (
+                                  <button
+                                    key={cat}
+                                    type="button"
+                                    className={`pill ${toolFilterCat === cat ? "active-filter" : ""}`}
+                                    onClick={() => setToolFilterCat(cat)}
+                                  >
+                                    {cat} ({counts[cat]})
+                                  </button>
+                                )
+                              )}
+                            </div>
+                            <input
+                              style={{ width: 220 }}
+                              placeholder="Filter tools by name..."
+                              value={toolSearch}
+                              onChange={(e) => setToolSearch(e.target.value)}
+                            />
+                          </div>
+                          {filtered.length === 0 ? (
+                            <span className="node-sub">No tools match the current filter.</span>
+                          ) : (
+                            groups.map((grp) => {
+                              const items = filtered.filter((t) =>
+                                grp === "other"
+                                  ? !["sonar", "fortify", "standards"].includes(t.category)
+                                  : t.category === grp
+                              );
+                              if (items.length === 0) return null;
+                              const openByDefault =
+                                grp !== "other" || toolFilterCat === "other" || Boolean(needle);
+                              return (
+                                <details key={grp} className="tool-group" open={openByDefault}>
+                                  <summary>
+                                    {grp.toUpperCase()} ({items.length})
+                                  </summary>
+                                  <div className="col">
+                                    {items.map((t) => (
+                                      <div key={t.name} className="row">
+                                        <span className="badge RUNNING">{t.category}</span>
+                                        <strong>{t.name}</strong>
+                                        <span className="node-sub">{t.description}</span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </details>
+                              );
+                            })
+                          )}
+                        </div>
+                      );
+                    })() : (
+                      <span className="node-sub">
+                        No VS Code MCP heartbeat received yet. Open VS Code with the extension active
+                        or run "Harness: Refresh Diagnostics to Backend".
+                      </span>
+                    )}
                   </div>
                 </>
               ) : (
@@ -1684,10 +1926,79 @@ export function App() {
                     placeholder="Global rules injected into every node..."
                   />
 
+                  <label className="node-sub">Repo Task Template (&#123;repo&#125; placeholder)</label>
+                  <textarea
+                    rows={3}
+                    value={tplRepo}
+                    onChange={(e) => setTplRepo(e.target.value)}
+                  />
+
+                  <label className="node-sub">Group Task Template (&#123;group&#125; placeholder)</label>
+                  <textarea
+                    rows={3}
+                    value={tplGroup}
+                    onChange={(e) => setTplGroup(e.target.value)}
+                  />
+
+                  <label className="node-sub">Project Task Template</label>
+                  <textarea
+                    rows={3}
+                    value={tplProject}
+                    onChange={(e) => setTplProject(e.target.value)}
+                  />
+
                   <div className="row">
                     <button onClick={saveProjectProfile}>Save Project Profile</button>
                     {projNotice && <span className="pill ok">{projNotice}</span>}
                   </div>
+                </div>
+              </div>
+
+              <div>
+                <div className="row" style={{ justifyContent: "space-between" }}>
+                  <h4 className="section-title">External Dependencies &amp; Contracts</h4>
+                  <button onClick={discoverDependenciesNow}>Scan Repos (deps)</button>
+                </div>
+                {depNotice && <div className="pill ok">{depNotice}</div>}
+                <div className="card col">
+                  <div className="row">
+                    <input
+                      style={{ width: 90 }}
+                      placeholder="key (db2)"
+                      value={depKey}
+                      onChange={(e) => setDepKey(e.target.value)}
+                    />
+                    <input
+                      style={{ flex: 1 }}
+                      placeholder="Label (IBM DB2)"
+                      value={depLabel}
+                      onChange={(e) => setDepLabel(e.target.value)}
+                    />
+                  </div>
+                  <div className="row">
+                    <input
+                      style={{ width: 130 }}
+                      placeholder="Repo (as400-mcp)"
+                      value={depRepo}
+                      onChange={(e) => setDepRepo(e.target.value)}
+                    />
+                    <input
+                      style={{ flex: 1 }}
+                      placeholder="Contract note..."
+                      value={depDesc}
+                      onChange={(e) => setDepDesc(e.target.value)}
+                    />
+                  </div>
+                  <button onClick={addManualDependency}>+ Add Dependency</button>
+                  {Object.entries(manifest?.databases ?? {}).map(([key, db]) => (
+                    <div key={key} className="row" style={{ justifyContent: "space-between" }}>
+                      <div>
+                        <strong>db.{key}</strong> ({db.label})
+                        <div className="node-sub">{db.role}</div>
+                      </div>
+                      <button onClick={() => removeDependency(key)}>Remove</button>
+                    </div>
+                  ))}
                 </div>
               </div>
 

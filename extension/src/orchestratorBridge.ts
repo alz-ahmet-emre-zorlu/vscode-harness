@@ -1,4 +1,5 @@
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 import { CopilotLlmClient } from "./llmClient";
@@ -194,36 +195,132 @@ export class OrchestratorBridge {
     });
   }
 
+  async addDependency(payload: {
+    key: string;
+    label: string;
+    role?: string;
+    connected_repos: string[];
+    contract_description?: string;
+  }): Promise<{ databases?: Record<string, unknown>; contracts?: unknown[] }> {
+    return this.requestJson("/api/manifest/dependencies", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async discoverDependencies(): Promise<{
+    added_databases: string[];
+    added_contracts: number;
+  }> {
+    return this.requestJson("/api/manifest/dependencies/discover", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  private collectGlobalInstructionPaths(): string[] {
+    const found: string[] = [];
+    const seen = new Set<string>();
+    const addIfExists = (p: string) => {
+      const resolved = path.resolve(p);
+      if (seen.has(resolved) || !fs.existsSync(resolved)) return;
+      seen.add(resolved);
+      found.push(resolved);
+    };
+
+    const chatCfg = vscode.workspace.getConfiguration("chat");
+    const locs = chatCfg.get<Record<string, boolean> | string[]>("instructionsFilesLocations");
+    const folderRoots = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+    const rawPaths: string[] = [];
+    if (Array.isArray(locs)) {
+      rawPaths.push(...locs);
+    } else if (locs && typeof locs === "object") {
+      for (const [k, enabled] of Object.entries(locs)) {
+        if (enabled) rawPaths.push(k);
+      }
+    }
+    const copilotCfg = vscode.workspace.getConfiguration("github.copilot.chat");
+    const codeGen = copilotCfg.get<Array<{ file?: string }>>("codeGeneration.instructions", []);
+    if (Array.isArray(codeGen)) {
+      for (const item of codeGen) {
+        if (item?.file) rawPaths.push(item.file);
+      }
+    }
+
+    for (const raw of rawPaths) {
+      const expanded = raw.startsWith("~") ? path.join(os.homedir(), raw.slice(1)) : raw;
+      if (path.isAbsolute(expanded)) {
+        addIfExists(expanded);
+      } else {
+        for (const root of folderRoots) {
+          addIfExists(path.join(root, expanded));
+        }
+      }
+    }
+
+    const userDirs = [
+      path.join(os.homedir(), ".copilot"),
+      path.join(os.homedir(), "Library", "Application Support", "Code", "User"),
+      path.join(os.homedir(), ".config", "Code", "User"),
+    ];
+    if (process.env.APPDATA) {
+      userDirs.push(path.join(process.env.APPDATA, "Code", "User"));
+      userDirs.push(path.join(process.env.APPDATA, "Code - Insiders", "User"));
+    }
+    for (const dir of userDirs) {
+      addIfExists(path.join(dir, "copilot-instructions.md"));
+      const promptsDir = path.join(dir, "prompts");
+      if (fs.existsSync(promptsDir) && fs.statSync(promptsDir).isDirectory()) {
+        for (const entry of fs.readdirSync(promptsDir)) {
+          if (entry.endsWith(".instructions.md")) {
+            addIfExists(path.join(promptsDir, entry));
+          }
+        }
+      }
+    }
+    return found.slice(0, 8);
+  }
+
   async absorbChatHistory(
     history: ReadonlyArray<vscode.ChatRequestTurn | vscode.ChatResponseTurn>,
     focusHint: string,
-    token: vscode.CancellationToken
-  ): Promise<{ memories_saved: number; pipelines_created: number }> {
+    token: vscode.CancellationToken,
+    preferredModel?: vscode.LanguageModelChat
+  ): Promise<{
+    memories_saved: number;
+    pipelines_created: number;
+    dependencies_added?: number;
+    contracts_added?: number;
+  }> {
     const hint = focusHint.trim();
     if (hint) {
       try {
         const candidateJson = JSON.parse(extractJsonBlock(hint)) as Record<string, unknown>;
         if (candidateJson && typeof candidateJson === "object") {
           if (Array.isArray(candidateJson.requests)) {
-            return this.requestJson<{ memories_saved: number; pipelines_created: number }>(
-              "/api/history/import",
-              {
-                method: "POST",
-                body: JSON.stringify({ exported_chat_json: candidateJson }),
-              }
-            );
+            return this.requestJson("/api/history/import", {
+              method: "POST",
+              body: JSON.stringify({ exported_chat_json: candidateJson }),
+            });
           }
-          if (Array.isArray(candidateJson.memories) || Array.isArray(candidateJson.pipelines)) {
-            return this.requestJson<{ memories_saved: number; pipelines_created: number }>(
-              "/api/history/import",
-              {
-                method: "POST",
-                body: JSON.stringify({
-                  memories: Array.isArray(candidateJson.memories) ? candidateJson.memories : [],
-                  pipelines: Array.isArray(candidateJson.pipelines) ? candidateJson.pipelines : [],
-                }),
-              }
-            );
+          if (
+            Array.isArray(candidateJson.memories) ||
+            Array.isArray(candidateJson.pipelines) ||
+            (candidateJson.databases && typeof candidateJson.databases === "object") ||
+            Array.isArray(candidateJson.contracts)
+          ) {
+            return this.requestJson("/api/history/import", {
+              method: "POST",
+              body: JSON.stringify({
+                memories: Array.isArray(candidateJson.memories) ? candidateJson.memories : [],
+                pipelines: Array.isArray(candidateJson.pipelines) ? candidateJson.pipelines : [],
+                databases:
+                  candidateJson.databases && typeof candidateJson.databases === "object"
+                    ? candidateJson.databases
+                    : {},
+                contracts: Array.isArray(candidateJson.contracts) ? candidateJson.contracts : [],
+              }),
+            });
           }
         }
       } catch {
@@ -279,39 +376,41 @@ export class OrchestratorBridge {
       "Analyze the TAIL / FINAL portion of this VS Code Copilot Chat transcript or project summary.",
       hint && allTurns.length > 0
         ? `Focus specifically on topic: ${hint}`
-        : "Prioritize architectural decisions, confirmed patterns, conventions, and remaining actionable tasks.",
+        : "Prioritize architectural decisions, confirmed patterns, conventions, external DB/service dependencies, and remaining actionable tasks.",
       "Extract:",
       "1. `memories`: confirmed architectural decisions, root causes, library rules, or conventions (scope: `project` or one of `" + repoKeys.join(", ") + "`).",
       "2. `pipelines`: actionable remaining tasks or repeatable workflows from the outcome, each with a clear `default_goal` using `[repo:<key>]` / `[group:...]` / `[project]` format.",
-      "Return ONLY valid JSON: {\"memories\": [{\"scope\": \"project\", \"title\": \"...\", \"content\": \"...\", \"tags\": []}], \"pipelines\": [{\"name\": \"...\", \"description\": \"...\", \"repos\": [], \"default_goal\": \"...\", \"tags\": []}]}",
+      "3. `databases` & `contracts` (optional, include when external stores like DB2/Redis/Kafka/Oracle are mentioned): map external dependencies (`db.<key>`) to the repo key that uses them.",
+      "Return ONLY valid JSON: {\"memories\": [{\"scope\": \"project\", \"title\": \"...\", \"content\": \"...\", \"tags\": []}], \"pipelines\": [{\"name\": \"...\", \"description\": \"...\", \"repos\": [], \"default_goal\": \"...\", \"tags\": []}], \"databases\": {}, \"contracts\": []}",
       "",
       transcript,
     ].join("\n");
 
     let payload: Record<string, unknown> = { transcript };
     try {
-      const reply = await this.llm.sendPrompt(prompt, token);
+      const reply = await this.llm.sendPrompt(prompt, token, preferredModel);
       const parsed = JSON.parse(extractJsonBlock(reply.text)) as {
         memories?: unknown[];
         pipelines?: unknown[];
+        databases?: Record<string, unknown>;
+        contracts?: unknown[];
       };
       payload = {
         transcript,
         memories: Array.isArray(parsed.memories) ? parsed.memories : [],
         pipelines: Array.isArray(parsed.pipelines) ? parsed.pipelines : [],
+        databases: parsed.databases && typeof parsed.databases === "object" ? parsed.databases : {},
+        contracts: Array.isArray(parsed.contracts) ? parsed.contracts : [],
       };
     } catch {
       // Fall back to backend deterministic transcript extractor.
       payload = { transcript };
     }
 
-    return this.requestJson<{ memories_saved: number; pipelines_created: number }>(
-      "/api/history/import",
-      {
-        method: "POST",
-        body: JSON.stringify(payload),
-      }
-    );
+    return this.requestJson("/api/history/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   }
 
   async pushDiagnosticsHeartbeat(): Promise<void> {
@@ -340,23 +439,20 @@ export class OrchestratorBridge {
       description: t.description.slice(0, 160),
     }));
 
-    let copilotModel = "";
-    try {
-      const m = await this.llm.selectModel();
-      copilotModel = m.id;
-    } catch {
-      copilotModel = "";
-    }
-
+    const modelInfo = await this.llm.getDiagnosticsModelInfo();
     const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+    const globalInstructions = this.collectGlobalInstructionPaths();
     await this.requestJson("/api/diagnostics/vscode", {
       method: "POST",
       body: JSON.stringify({
         extension_version: "0.2.0",
-        copilot_model: copilotModel,
+        copilot_model: modelInfo.modelLabel,
+        model_source: modelInfo.modelSource,
+        available_models: modelInfo.availableModels,
         max_concurrent_requests: Math.min(2, Math.max(1, cfg.get<number>("maxConcurrentRequests", 1))),
         input_token_soft_cap: cfg.get<number>("inputTokenSoftCap", 160000),
         workspace_folders: folders,
+        global_instruction_files: globalInstructions,
         discovered_tools: tools,
       }),
     });
@@ -364,7 +460,8 @@ export class OrchestratorBridge {
 
   async planRun(
     goal: string,
-    token: vscode.CancellationToken
+    token: vscode.CancellationToken,
+    preferredModel?: vscode.LanguageModelChat
   ): Promise<BackendDagRun> {
     const manifest = await this.requestJson<{
       repos?: Record<string, { label?: string; stack?: string }>;
@@ -387,7 +484,7 @@ export class OrchestratorBridge {
     let edges: Array<Record<string, unknown>> = [];
 
     try {
-      const reply = await this.llm.sendPrompt(prompt, token);
+      const reply = await this.llm.sendPrompt(prompt, token, preferredModel);
       const parsed = JSON.parse(extractJsonBlock(reply.text)) as Record<string, unknown>;
       const normalized = normalizePlannedDag(parsed, repoKeys, goal);
       nodes = normalized.nodes;
@@ -416,7 +513,8 @@ export class OrchestratorBridge {
   async executeLoop(
     runId: string,
     stream: vscode.ChatResponseStream,
-    token: vscode.CancellationToken
+    token: vscode.CancellationToken,
+    preferredModel?: vscode.LanguageModelChat
   ): Promise<BackendDagRun> {
     const manifest = await this.requestJson<{
       gates?: {
@@ -492,7 +590,7 @@ export class OrchestratorBridge {
 
       let reply;
       try {
-        reply = await this.llm.sendPrompt(execPrompt, token);
+        reply = await this.llm.sendPrompt(execPrompt, token, preferredModel);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         await this.requestJson(`/api/runs/${runId}/nodes/${node.id}/status`, {

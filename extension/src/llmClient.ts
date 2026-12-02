@@ -58,9 +58,17 @@ export interface LlmReply {
   modelId: string;
 }
 
+export interface ModelDiagnosticsInfo {
+  modelLabel: string;
+  modelSource: "pinned" | "chat-picker" | "auto-fallback";
+  availableModels: string[];
+}
+
 export class CopilotLlmClient {
   private gate: ConcurrencyGate;
   private budget: TokenBudgetGuard;
+  // Metadata strings only; never retain LanguageModelChat instances past a request.
+  private lastChatModelMeta: { id: string; name: string; vendor: string } | null = null;
 
   constructor() {
     const cfg = vscode.workspace.getConfiguration("vscodeHarness");
@@ -76,33 +84,117 @@ export class CopilotLlmClient {
     this.budget = new TokenBudgetGuard(cfg.get<number>("inputTokenSoftCap", 160_000));
   }
 
-  async selectModel(): Promise<vscode.LanguageModelChat> {
-    const cfg = vscode.workspace.getConfiguration("vscodeHarness");
-    const family = cfg.get<string>("modelFamily", "").trim();
-    const selector: vscode.LanguageModelChatSelector = family
-      ? { vendor: "copilot", family }
-      : { vendor: "copilot" };
-
-    let models = await vscode.lm.selectChatModels(selector);
-    if (models.length === 0 && family) {
-      models = await vscode.lm.selectChatModels({ vendor: "copilot" });
-    }
-    if (models.length === 0) {
-      models = await vscode.lm.selectChatModels({});
-    }
-    if (models.length === 0) {
-      throw new Error(
-        "No VS Code Language Model available. Ensure GitHub Copilot Chat is signed in."
-      );
-    }
-    return models[0];
+  recordChatModel(model?: vscode.LanguageModelChat): boolean {
+    if (!model) return false;
+    const changed =
+      this.lastChatModelMeta?.id !== model.id || this.lastChatModelMeta?.name !== model.name;
+    this.lastChatModelMeta = {
+      id: model.id,
+      name: model.name || model.id,
+      vendor: model.vendor || "chat",
+    };
+    return changed;
   }
 
-  async sendPrompt(prompt: string, token: vscode.CancellationToken): Promise<LlmReply> {
+  async listAvailableModels(): Promise<vscode.LanguageModelChat[]> {
+    try {
+      return await vscode.lm.selectChatModels({});
+    } catch {
+      return [];
+    }
+  }
+
+  async selectModel(preferredModel?: vscode.LanguageModelChat): Promise<vscode.LanguageModelChat> {
+    const cfg = vscode.workspace.getConfiguration("vscodeHarness");
+    const pinnedId = cfg.get<string>("pinnedModelId", "").trim();
+    const family = cfg.get<string>("modelFamily", "").trim();
+    const allModels = await this.listAvailableModels();
+
+    if (pinnedId) {
+      const needle = pinnedId.toLowerCase();
+      const pinned = allModels.find(
+        (m) => m.id.toLowerCase() === needle || (m.name && m.name.toLowerCase() === needle)
+      );
+      if (pinned) {
+        return pinned;
+      }
+    }
+
+    if (preferredModel) {
+      this.recordChatModel(preferredModel);
+      return preferredModel;
+    }
+
+    if (family) {
+      const byFamily = await vscode.lm.selectChatModels({ family });
+      if (byFamily.length > 0) {
+        return byFamily[0];
+      }
+      const fuzzy = allModels.find(
+        (m) =>
+          m.family?.toLowerCase() === family.toLowerCase() ||
+          m.id.toLowerCase().includes(family.toLowerCase())
+      );
+      if (fuzzy) {
+        return fuzzy;
+      }
+    }
+
+    if (allModels.length > 0) {
+      return allModels[0];
+    }
+    throw new Error(
+      "No VS Code Language Model available. Ensure GitHub Copilot Chat or a custom LM provider is active."
+    );
+  }
+
+  async getDiagnosticsModelInfo(): Promise<ModelDiagnosticsInfo> {
+    const cfg = vscode.workspace.getConfiguration("vscodeHarness");
+    const pinnedId = cfg.get<string>("pinnedModelId", "").trim();
+    const allModels = await this.listAvailableModels();
+    const availableModels = allModels.map((m) =>
+      m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id
+    );
+
+    if (pinnedId) {
+      const needle = pinnedId.toLowerCase();
+      const match = allModels.find(
+        (m) => m.id.toLowerCase() === needle || (m.name && m.name.toLowerCase() === needle)
+      );
+      return {
+        modelLabel: match ? match.name || match.id : pinnedId,
+        modelSource: "pinned",
+        availableModels,
+      };
+    }
+
+    if (this.lastChatModelMeta) {
+      return {
+        modelLabel: `${this.lastChatModelMeta.name} (${this.lastChatModelMeta.id})`,
+        modelSource: "chat-picker",
+        availableModels,
+      };
+    }
+
+    const fallback = allModels[0];
+    return {
+      modelLabel: fallback
+        ? `${fallback.name || fallback.id} (Chat picker awaits @harness run)`
+        : "Waiting for @harness Chat call",
+      modelSource: "auto-fallback",
+      availableModels,
+    };
+  }
+
+  async sendPrompt(
+    prompt: string,
+    token: vscode.CancellationToken,
+    preferredModel?: vscode.LanguageModelChat
+  ): Promise<LlmReply> {
     const { text: boundedPrompt, tokens: inputTokens } = this.budget.trimText(prompt);
 
     return this.gate.run(async () => {
-      const model = await this.selectModel();
+      const model = await this.selectModel(preferredModel);
       const messages = [vscode.LanguageModelChatMessage.User(boundedPrompt)];
       const response = await model.sendRequest(messages, {}, token);
 

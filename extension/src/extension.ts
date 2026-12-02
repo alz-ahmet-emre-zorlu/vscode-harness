@@ -81,6 +81,40 @@ export function activate(context: vscode.ExtensionContext): void {
     })
   );
 
+  context.subscriptions.push(
+    vscode.commands.registerCommand("vscode-harness.selectModel", async () => {
+      const models = await llm.listAvailableModels();
+      const items: Array<{ label: string; description: string; detail: string; modelId: string }> = [
+        {
+          label: "$(sparkle) Auto (Follow Copilot Chat Picker)",
+          description: "Clears pinnedModelId",
+          detail: "Uses whichever model you pick in the VS Code Chat dropdown (including custom models).",
+          modelId: "",
+        },
+        ...models.map((m) => ({
+          label: m.name || m.id,
+          description: `${m.vendor} · ${m.family || m.id}`,
+          detail: `Pin exact model ID: ${m.id}`,
+          modelId: m.id,
+        })),
+      ];
+      const picked = await vscode.window.showQuickPick(items, {
+        placeHolder: "Select model policy for VS Code Harness",
+      });
+      if (!picked) return;
+      await vscode.workspace
+        .getConfiguration("vscodeHarness")
+        .update("pinnedModelId", picked.modelId, vscode.ConfigurationTarget.Global);
+      const bridge = new OrchestratorBridge(getBackendUrl(), llm);
+      await bridge.pushDiagnosticsHeartbeat().catch(() => {});
+      vscode.window.showInformationMessage(
+        picked.modelId
+          ? `Harness pinned model: ${picked.label}`
+          : "Harness model set to Auto (Follow Copilot Chat Picker)."
+      );
+    })
+  );
+
   const sendHeartbeat = () => {
     const bridge = new OrchestratorBridge(getBackendUrl(), llm);
     bridge.pushDiagnosticsHeartbeat().catch(() => {});
@@ -122,6 +156,10 @@ export function activate(context: vscode.ExtensionContext): void {
       const command = request.command ?? "run";
       const prompt = request.prompt.trim();
 
+      if (request.model && llm.recordChatModel(request.model)) {
+        bridge.pushDiagnosticsHeartbeat().catch(() => {});
+      }
+
       try {
         if (command === "absorb") {
           const mode = prompt.toLowerCase();
@@ -139,21 +177,57 @@ export function activate(context: vscode.ExtensionContext): void {
               [
                 "Hafıza/Pipeline içe aktarmak için 3 yöntemden birini kullanın:",
                 "- `@harness /absorb project` — Manifestteki tüm repoların `AGENTS.md`, `DESIGN.md`, `SKILL.md`, `README.md` ve stack bilgilerini tarayıp doğrudan Neo4j'e yazar.",
-                "- `@harness /absorb <Copilot özeti veya JSON>` — Copilot Chat'ten aldığınız özeti ya da `{ \"memories\": [...], \"pipelines\": [...] }` JSON'unu doğrudan absorb eder.",
+                "- `@harness /absorb <Copilot özeti veya JSON>` — Copilot Chat'ten aldığınız özeti ya da `{ \"memories\": [...], \"pipelines\": [...], \"databases\": {...}, \"contracts\": [...] }` JSON'unu doğrudan absorb eder.",
                 "- Mevcut bir Copilot sohbetinin en altına `@harness /absorb` yazarak o sohbeti özetleyip Neo4j + Pipelines'a aktarır (veya Graph UI -> **Pipelines** içinden JSON import yapabilirsiniz).",
               ].join("\n")
             );
             return;
           }
           stream.progress("Analyzing summary / chat history -> Neo4j memories & Pipelines...");
-          const res = await bridge.absorbChatHistory(chatContext.history, prompt, token);
+          const res = await bridge.absorbChatHistory(chatContext.history, prompt, token, request.model);
           stream.markdown(
-            `İşlem tamamlandı: **${res.memories_saved}** hafıza kaydı (Neo4j/JSON) ve **${res.pipelines_created}** Pipeline oluşturuldu.`
+            `İşlem tamamlandı: **${res.memories_saved}** hafıza kaydı (Neo4j/JSON), **${res.pipelines_created}** Pipeline` +
+              (res.dependencies_added || res.contracts_added
+                ? `, **${res.dependencies_added ?? 0}** bağımlılık ve **${res.contracts_added ?? 0}** kontrat`
+                : "") +
+              " oluşturuldu."
           );
           return;
         }
 
         if (command === "init") {
+          const lowerPrompt = prompt.toLowerCase();
+          if (lowerPrompt === "dep scan" || lowerPrompt === "deps scan" || lowerPrompt === "dependencies") {
+            stream.progress("Scanning configured repos (AGENTS.md, requirements, configs) for external dependencies...");
+            const res = await bridge.discoverDependencies();
+            stream.markdown(
+              res.added_databases.length > 0 || res.added_contracts > 0
+                ? `Yeni bağımlılıklar eklendi: **${res.added_databases.join(", ") || "-"}** (${res.added_contracts} kontrat -> \`architecture.manifest.local.json\`).`
+                : "Yeni dış bağımlılık bulunamadı (mevcut tüm tespit edilen bağımlılıklar zaten manifestte)."
+            );
+            return;
+          }
+          if (lowerPrompt.startsWith("dep add ")) {
+            const rawSpec = prompt.slice(8).trim();
+            const [depKey, depLabel, targetRepo, desc] = rawSpec.split("|").map((s) => s.trim());
+            if (!depKey || !targetRepo) {
+              stream.markdown(
+                "Kullanım: `@harness /init dep add <key> | <Label> | <repo_key> | <açıklama>`\nÖrnek: `@harness /init dep add db2 | IBM DB2 (AS400) | as400-mcp | DB2 SQL queries`"
+              );
+              return;
+            }
+            await bridge.addDependency({
+              key: depKey,
+              label: depLabel || depKey.toUpperCase(),
+              role: desc || `${depLabel || depKey} integration`,
+              connected_repos: targetRepo.split(/[,\s+]+/).filter(Boolean),
+              contract_description: desc || `${depLabel || depKey} connection`,
+            });
+            stream.markdown(
+              `Bağımlılık kaydedildi: \`db.${depKey}\` -> \`${targetRepo}\` (\`architecture.manifest.local.json\`).`
+            );
+            return;
+          }
           stream.progress("Scanning workspace / parent folders for repositories...");
           const { discovered } = await bridge.discoverAndApplyWorkspace();
           if (discovered.length === 0) {
@@ -356,13 +430,13 @@ export function activate(context: vscode.ExtensionContext): void {
 
         GraphPanel.createOrShow(context.extensionUri, getBackendUrl());
         stream.progress("Planning multi-repo DAG via Copilot LM...");
-        const run = await bridge.planRun(prompt, token);
+        const run = await bridge.planRun(prompt, token, request.model);
         activeRuns.set(run.id, { id: run.id, goal: run.goal });
         stream.markdown(
           `Created DAG run \`${run.id}\` with **${run.nodes.length}** nodes. Starting autonomous loop...\n\n`
         );
         try {
-          await bridge.executeLoop(run.id, stream, token);
+          await bridge.executeLoop(run.id, stream, token, request.model);
         } finally {
           activeRuns.delete(run.id);
         }

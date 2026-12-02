@@ -80,6 +80,27 @@ class LlmLimits(BaseModel):
     maxAllowedConcurrent: int = 2
 
 
+class TaskTemplatesConfig(BaseModel):
+    repo: str = (
+        "[repo:{repo}]\n"
+        "Amaç: ...\n"
+        "Kabul: build/test geçsin, konsol/HTTP hatası 0 olsun.\n"
+        "Sınır: Diğer repolara dokunma."
+    )
+    group: str = (
+        "[group:{group}]\n"
+        "Amaç: ...\n"
+        "Kabul: kontrat ve testler geçsin, Sonar Major+ 0 olsun.\n"
+        "Sınır: İlgisiz repolara dokunma."
+    )
+    project: str = (
+        "[project]\n"
+        "Amaç: ...\n"
+        "Kabul: uçtan uca akış + browser + Sonar/Fortify gate geçsin.\n"
+        "Sınır: Mevcut auth/chat akışı bozulmasın."
+    )
+
+
 class ProjectMeta(BaseModel):
     name: str
     projectType: str = "multi-repo-app"
@@ -87,6 +108,7 @@ class ProjectMeta(BaseModel):
     businessDescription: str = ""
     tags: list[str] = Field(default_factory=list)
     customInstructions: str = ""
+    taskTemplates: TaskTemplatesConfig = Field(default_factory=TaskTemplatesConfig)
     maxRetries: int = 3
     llmLimits: LlmLimits = Field(default_factory=LlmLimits)
 
@@ -98,6 +120,7 @@ class UpdateProjectProfileRequest(BaseModel):
     businessDescription: str = ""
     tags: list[str] = Field(default_factory=list)
     customInstructions: str = ""
+    taskTemplates: TaskTemplatesConfig | None = None
 
 
 class AuthConfig(BaseModel):
@@ -187,6 +210,58 @@ class ContractEdge(BaseModel):
     source: str = Field(alias="from")
     to: str
     description: str = ""
+
+
+class UpsertDependencyRequest(BaseModel):
+    key: str
+    label: str = ""
+    version: str = ""
+    role: str = ""
+    uriEnv: str = ""
+    connected_repos: list[str] = Field(default_factory=list)
+    contract_description: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_dep(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        raw_key = _as_str(out.get("key") or out.get("label"), "dependency").lower()
+        import re
+
+        slug = re.sub(r"[^a-z0-9_-]+", "-", raw_key).strip("-") or "dependency"
+        if slug.startswith("db."):
+            slug = slug[3:]
+        out["key"] = slug
+        out["label"] = _as_str(out.get("label"), slug.upper())
+        out["version"] = _as_str(out.get("version"))
+        out["role"] = _as_str(out.get("role"))
+        out["uriEnv"] = _as_str(out.get("uriEnv"))
+        out["connected_repos"] = _as_str_list(out.get("connected_repos"))
+        out["contract_description"] = _as_str(out.get("contract_description"))
+        return out
+
+
+class AddContractRequest(BaseModel):
+    model_config = {"populate_by_name": True}
+
+    source: str = Field(alias="from")
+    to: str
+    description: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_contract(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        src = _as_str(out.get("from") or out.get("source"))
+        tgt = _as_str(out.get("to") or out.get("target"))
+        out["from"] = src
+        out["to"] = tgt
+        out["description"] = _as_str(out.get("description"))
+        return out
 
 
 class Manifest(BaseModel):
@@ -589,6 +664,8 @@ class HistoryImportRequest(BaseModel):
     exported_chat_json: dict[str, Any] | None = None
     memories: list[CreateMemoryRequest] = Field(default_factory=list)
     pipelines: list[CreatePipelineRequest] = Field(default_factory=list)
+    databases: dict[str, DatabaseConfig] = Field(default_factory=dict)
+    contracts: list[ContractEdge] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -625,12 +702,51 @@ class HistoryImportRequest(BaseModel):
             if isinstance(raw_pipelines, list)
             else []
         )
+        raw_dbs = out.get("databases")
+        if isinstance(raw_dbs, dict):
+            cleaned_dbs: dict[str, Any] = {}
+            for k, v in raw_dbs.items():
+                if isinstance(v, DatabaseConfig):
+                    cleaned_dbs[k] = v
+                elif isinstance(v, dict):
+                    cleaned_dbs[str(k)] = {
+                        "label": _as_str(v.get("label"), str(k).upper()),
+                        "version": _as_str(v.get("version")),
+                        "role": _as_str(v.get("role")),
+                        "uriEnv": _as_str(v.get("uriEnv")),
+                    }
+            out["databases"] = cleaned_dbs
+        else:
+            out["databases"] = {}
+
+        raw_contracts = out.get("contracts")
+        if isinstance(raw_contracts, list):
+            cleaned_contracts: list[Any] = []
+            for c in raw_contracts:
+                if isinstance(c, ContractEdge):
+                    cleaned_contracts.append(c)
+                elif isinstance(c, dict):
+                    src = _as_str(c.get("from") or c.get("source"))
+                    tgt = _as_str(c.get("to") or c.get("target"))
+                    if src and tgt:
+                        cleaned_contracts.append(
+                            {
+                                "from": src,
+                                "to": tgt,
+                                "description": _as_str(c.get("description")),
+                            }
+                        )
+            out["contracts"] = cleaned_contracts
+        else:
+            out["contracts"] = []
         return out
 
 
 class HistoryImportResponse(BaseModel):
     memories_saved: int
     pipelines_created: int
+    dependencies_added: int = 0
+    contracts_added: int = 0
     memory_ids: list[str] = Field(default_factory=list)
     pipeline_ids: list[str] = Field(default_factory=list)
 
@@ -644,8 +760,11 @@ class DiscoveredToolStatus(BaseModel):
 class VsCodeHeartbeatRequest(BaseModel):
     extension_version: str = "0.2.0"
     copilot_model: str = ""
+    model_source: str = "auto-fallback"
+    available_models: list[str] = Field(default_factory=list)
     max_concurrent_requests: int = 1
     input_token_soft_cap: int = 160_000
     workspace_folders: list[str] = Field(default_factory=list)
+    global_instruction_files: list[str] = Field(default_factory=list)
     discovered_tools: list[DiscoveredToolStatus] = Field(default_factory=list)
     updated_at: str = Field(default_factory=utc_now_iso)

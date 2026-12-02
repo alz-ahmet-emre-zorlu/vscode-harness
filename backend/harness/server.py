@@ -19,14 +19,17 @@ from .context_builder import HierarchicalContextBuilder
 from .dag_engine import DagEngine
 from .memory import MemoryStore
 from .models import (
+    AddContractRequest,
     ApplyDiscoveryRequest,
     BrowserInspectRequest,
     ContextBuildRequest,
     ContextBuildResponse,
+    ContractEdge,
     CreateMemoryRequest,
     CreatePipelineRequest,
     CreateRunRequest,
     DagRun,
+    DatabaseConfig,
     DiscoverRequest,
     DiscoveryResult,
     GateReportRequest,
@@ -42,11 +45,18 @@ from .models import (
     TaskQueueRequest,
     UpdateProjectProfileRequest,
     UpdateRepoSettingsRequest,
+    UpsertDependencyRequest,
     VerifyNodeRequest,
     VsCodeHeartbeatRequest,
 )
 from .pipelines import PipelineStore
-from .repo_discovery import discover_repo, discover_workspace_repos, extract_project_memories
+from .repo_discovery import (
+    discover_dependencies_from_repos,
+    discover_repo,
+    discover_workspace_repos,
+    extract_project_memories,
+    find_global_copilot_instructions,
+)
 from .verifier import Verifier
 
 
@@ -158,6 +168,8 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         manifest.project.businessDescription = req.businessDescription
         manifest.project.tags = [t.strip() for t in req.tags if t.strip()]
         manifest.project.customInstructions = req.customInstructions
+        if req.taskTemplates is not None:
+            manifest.project.taskTemplates = req.taskTemplates
         persist_manifest()
         refresh_manifest_dependents()
         dumped = manifest.model_dump(by_alias=True)
@@ -276,6 +288,98 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         dumped = manifest.model_dump(by_alias=True)
         await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
         return dumped
+
+    @app.post("/api/manifest/dependencies")
+    async def upsert_dependency(req: UpsertDependencyRequest) -> dict[str, Any]:
+        manifest.databases[req.key] = DatabaseConfig(
+            label=req.label or req.key.upper(),
+            version=req.version,
+            role=req.role,
+            uriEnv=req.uriEnv,
+        )
+        source_id = f"db.{req.key}"
+        existing_pairs = {(c.source, c.to) for c in manifest.contracts}
+        for repo_key in req.connected_repos:
+            if (source_id, repo_key) not in existing_pairs:
+                manifest.contracts.append(
+                    ContractEdge(
+                        source=source_id,
+                        to=repo_key,
+                        description=req.contract_description or req.role or f"{req.label} connection",
+                    )
+                )
+                existing_pairs.add((source_id, repo_key))
+        persist_manifest()
+        refresh_manifest_dependents()
+        dumped = manifest.model_dump(by_alias=True)
+        await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
+        return dumped
+
+    @app.delete("/api/manifest/dependencies/{db_key}")
+    async def delete_dependency(db_key: str) -> dict[str, Any]:
+        if db_key not in manifest.databases:
+            raise HTTPException(status_code=404, detail=f"Dependency not found: {db_key}")
+        del manifest.databases[db_key]
+        dep_node = f"db.{db_key}"
+        manifest.contracts = [
+            c for c in manifest.contracts if c.source != dep_node and c.to != dep_node
+        ]
+        persist_manifest()
+        refresh_manifest_dependents()
+        dumped = manifest.model_dump(by_alias=True)
+        await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
+        return dumped
+
+    @app.post("/api/manifest/contracts")
+    async def add_manifest_contract(req: AddContractRequest) -> dict[str, Any]:
+        if not any(c.source == req.source and c.to == req.to for c in manifest.contracts):
+            manifest.contracts.append(
+                ContractEdge(source=req.source, to=req.to, description=req.description)
+            )
+            persist_manifest()
+            refresh_manifest_dependents()
+        dumped = manifest.model_dump(by_alias=True)
+        await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
+        return dumped
+
+    @app.delete("/api/manifest/contracts/{idx}")
+    async def delete_manifest_contract(idx: int) -> dict[str, Any]:
+        if idx < 0 or idx >= len(manifest.contracts):
+            raise HTTPException(status_code=404, detail=f"Contract index out of range: {idx}")
+        manifest.contracts.pop(idx)
+        persist_manifest()
+        refresh_manifest_dependents()
+        dumped = manifest.model_dump(by_alias=True)
+        await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
+        return dumped
+
+    @app.post("/api/manifest/dependencies/discover")
+    async def discover_manifest_dependencies() -> dict[str, Any]:
+        discovered_dbs, discovered_contracts = discover_dependencies_from_repos(
+            manifest, cfg.workspace_root, verifier.resolve_repo_dir
+        )
+        added_dbs: list[str] = []
+        for k, db_cfg in discovered_dbs.items():
+            if k not in manifest.databases:
+                manifest.databases[k] = db_cfg
+                added_dbs.append(k)
+        existing_pairs = {(c.source, c.to) for c in manifest.contracts}
+        added_contracts = 0
+        for edge in discovered_contracts:
+            if (edge.source, edge.to) not in existing_pairs:
+                manifest.contracts.append(edge)
+                existing_pairs.add((edge.source, edge.to))
+                added_contracts += 1
+        if added_dbs or added_contracts:
+            persist_manifest()
+            refresh_manifest_dependents()
+        dumped = manifest.model_dump(by_alias=True)
+        await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
+        return {
+            "added_databases": added_dbs,
+            "added_contracts": added_contracts,
+            "manifest": dumped,
+        }
 
     @app.post("/api/runs", response_model=DagRun)
     async def create_run(req: CreateRunRequest) -> DagRun:
@@ -507,6 +611,8 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
     async def import_chat_history(req: HistoryImportRequest) -> HistoryImportResponse:
         mem_ids: list[str] = []
         pipe_ids: list[str] = []
+        deps_added = 0
+        contracts_added = 0
 
         for m in req.memories:
             saved = memory_store.add(
@@ -523,6 +629,22 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         for p in req.pipelines:
             created = pipeline_store.create(p)
             pipe_ids.append(created.id)
+
+        if req.databases or req.contracts:
+            for k, db_cfg in req.databases.items():
+                if k not in manifest.databases:
+                    manifest.databases[k] = db_cfg
+                    deps_added += 1
+            existing_pairs = {(c.source, c.to) for c in manifest.contracts}
+            for edge in req.contracts:
+                if (edge.source, edge.to) not in existing_pairs:
+                    manifest.contracts.append(edge)
+                    existing_pairs.add((edge.source, edge.to))
+                    contracts_added += 1
+            if deps_added or contracts_added:
+                persist_manifest()
+                refresh_manifest_dependents()
+                await ws_manager.broadcast("MANIFEST_UPDATE", manifest.model_dump(by_alias=True))
 
         # Deterministic extraction from VS Code Chat Export JSON or raw transcript when no structured arrays supplied.
         raw_lines: list[str] = []
@@ -573,6 +695,8 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         return HistoryImportResponse(
             memories_saved=len(mem_ids),
             pipelines_created=len(pipe_ids),
+            dependencies_added=deps_added,
+            contracts_added=contracts_added,
             memory_ids=mem_ids,
             pipeline_ids=pipe_ids,
         )
@@ -581,6 +705,7 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
     async def report_vscode_heartbeat(req: VsCodeHeartbeatRequest) -> dict[str, Any]:
         nonlocal latest_vscode_heartbeat
         latest_vscode_heartbeat = req
+        context_builder.global_instruction_paths = list(req.global_instruction_files)
         payload = req.model_dump(mode="json")
         await ws_manager.broadcast("DIAGNOSTICS_UPDATE", payload)
         return {"ok": True, "tools": len(req.discovered_tools)}
@@ -605,14 +730,34 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         standards_mcp_active = any(t.category == "standards" for t in tools)
 
         skills_status: list[dict[str, Any]] = []
+        has_local_copilot = False
         for s in manifest.skills:
             p = (cfg.workspace_root / s).resolve()
-            skills_status.append({"scope": "project", "path": s, "exists": p.is_file()})
+            exists = p.is_file()
+            if exists and ("copilot-instructions" in s or s.endswith(".instructions.md")):
+                has_local_copilot = True
+            skills_status.append({"scope": "project", "path": s, "exists": exists})
         for repo_key, repo_cfg in manifest.repos.items():
             repo_dir = verifier.resolve_repo_dir(repo_key)
+            if (repo_dir / ".github" / "copilot-instructions.md").is_file():
+                has_local_copilot = True
+                skills_status.append(
+                    {"scope": repo_key, "path": ".github/copilot-instructions.md", "exists": True}
+                )
             for s in repo_cfg.skills:
                 exists = (repo_dir / s).is_file() or (cfg.workspace_root / s).is_file()
+                if exists and ("copilot-instructions" in s or s.endswith(".instructions.md")):
+                    has_local_copilot = True
                 skills_status.append({"scope": repo_key, "path": s, "exists": exists})
+
+        if not has_local_copilot:
+            extra_global = (
+                latest_vscode_heartbeat.global_instruction_files
+                if latest_vscode_heartbeat
+                else None
+            )
+            for gpath in find_global_copilot_instructions(extra_global):
+                skills_status.append({"scope": "global", "path": str(gpath), "exists": True})
 
         repos_status = [
             {

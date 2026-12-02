@@ -11,9 +11,12 @@ VS Code Chat panelinde (`Ctrl+Alt+I`) doğrudan kullanılır:
 | Komut | Ne İşe Yarar? | Örnek Kullanım |
 |---|---|---|
 | `@harness /init` | Açık workspace klasörlerini (`AGENTS.md`, `package.json`, `pom.xml`, `pyproject.toml`, `sonar-project.properties`, `application.yml`, `angular.json`) tarar ve repo rollerini önerir. | `@harness /init` |
-| `@harness /init apply` | Önerilen repo etiketlerini ve çıkarılan meta verileri `architecture.manifest.json` dosyasına kaydeder. | `@harness /init apply` |
+| `@harness /init apply [seçim]` | Seçilen repo etiketlerini (`folderA=ui folderB=bff` gibi) `architecture.manifest.local.json` dosyasına kaydeder. | `@harness /init apply` |
+| `@harness /init dep scan` | Repolardaki `AGENTS.md`, `README.md`, `requirements.txt`, `pyproject.toml`, `package.json`, `pom.xml`, `application.yml` ve `.env.example` anahtarlarından dış bağımlılıkları (`db2`, `neo4j`, `postgres`, `redis`, `kafka` vb.) otomatik bulur. | `@harness /init dep scan` |
+| `@harness /init dep add <key> \| <Label> \| <repo> \| <açıklama>` | Kod içinde doğrudan görülmeyen dış bağımlılıkları (`as400-mcp -> db2` gibi) ve kontratlarını manifeste ekler. | `@harness /init dep add db2 \| IBM DB2 \| as400-mcp \| AS400 DB2 sorguları` |
 | `@harness /run <görev>` | Görevi DAG'a böler, canlı Execution Graph panelini açar; build/test, Sonar/Fortify kapıları ve UI browser doğrulaması geçene kadar durmadan çalışır. | `@harness /run [repo:ui] ...` |
-| `@harness /absorb [odak]` | Açık Copilot Chat sohbetinin **son kısmındaki** (aksi belirtilmedikçe en güncel sonuç & kararlara odaklanır) yazışmaları okuyup Neo4j/JSON hafızasına ve Pipeline'lara dönüştürür. | `@harness /absorb` veya `@harness /absorb ldap` |
+| `@harness /absorb project` | Manifestteki tüm repoların `AGENTS.md`, `DESIGN.md`, `SKILL.md`, `README.md` ve stack profillerini okuyup doğrudan Neo4j/JSON hafızasına yazar. | `@harness /absorb project` |
+| `@harness /absorb [odak veya özet/JSON]` | Mevcut Copilot Chat geçmişinin son kısmını, yapıştırılan bir özet metni veya doğrudan `{memories, pipelines, databases, contracts}` JSON'unu okuyup Neo4j + Pipelines + Architecture bağımlılıklarına aktarır. | `@harness /absorb` veya `@harness /absorb ldap` |
 | `@harness /browser [rotalar veya URL]` | Local Angular UI rotalarını Playwright (LDAP login destekli) ile kontrol eder; `http://...` verilirse VS Code içi Simple Browser'da açar. | `@harness /browser /chat /graph /admin` veya `@harness /browser http://localhost:4200` |
 | `@harness /memory [scope]` | Proje veya repo bazlı hafıza kayıtlarını listeler (`project`, `ui`, `bff`, `core` veya özel repo anahtarı). | `@harness /memory ui` |
 | `@harness /memory add <scope> \| <başlık> \| <içerik>` | Manuel hafıza kaydı ekler (Neo4j açıksa Neo4j'e, kapalıysa JSON kuyruğuna yazar). | `@harness /memory add bff \| Swagger \| /v3/api-docs aktif` |
@@ -61,27 +64,45 @@ Sınır: Postgres sadece read-only kullanılsın; mevcut /chat akışı bozulmas
 - **`Harness: Open Live Execution Graph`** (`vscode-harness.openGraph`) — React Flow canlı graf panelini açar.
 - **`Harness: Open Local UI in VS Code Browser`** (`vscode-harness.openLocalUiInSimpleBrowser`) — Local UI URL'ini VS Code Simple Browser sekmesinde açar.
 - **`Harness: Pause Active Run`** (`vscode-harness.stopActiveRun`) — Aktif DAG koşusunu duraklatır.
-- **`Harness: Refresh Diagnostics to Backend`** (`vscode-harness.syncDiagnostics`) — Aktif `vscode.lm.tools` MCP'lerini, workspace klasörlerini ve limitleri anlık olarak backend Diagnostics ekranına gönderir.
+- **`Harness: Refresh Diagnostics to Backend`** (`vscode-harness.syncDiagnostics`) — Aktif `vscode.lm.tools` MCP'lerini, global Copilot instruction dosyalarını, workspace klasörlerini ve limitleri anlık olarak backend Diagnostics ekranına gönderir.
+- **`Harness: Select Model`** (`vscode-harness.selectModel`) — Hibrit model politikasını seçer: `Auto (Follow Copilot Chat Picker)` ile Chat penceresindeki seçili modeli (custom modeller dahil) izler veya listeden tek bir modeli `pinnedModelId` olarak sabitler.
+
+---
+
+## 3.5 VS Code Ayarları (`vscodeHarness.*`)
+
+VS Code `Settings` (`Ctrl+,`) ekranından yapılandırılır:
+
+| Ayar | Varsayılan | Ne İşe Yarar? |
+|---|---|---|
+| `vscodeHarness.backendUrl` | `http://127.0.0.1:8765` | Extension'ın bağlanacağı Python FastAPI backend URL'i. |
+| `vscodeHarness.maxConcurrentRequests` | `1` | Eşzamanlı Copilot LM çağrı limiti (`[1, 2]` aralığına sert kilitlidir; 3. istek hatasını engeller). |
+| `vscodeHarness.inputTokenSoftCap` | `160000` | 200k girdi penceresi içinde prompt kırpma soft sınırı. |
+| `vscodeHarness.maxOutputTokens` | `32000` | Hedef çıktı token bütçesi. |
+| `vscodeHarness.pinnedModelId` | `""` | Boş bırakılırsa `@harness` çağrıları o an VS Code Chat dropdown'ında seçili modeli (`request.model`, custom modeller dahil) kullanır. Doldurulursa (veya `Harness: Select Model` ile seçilirse) her koşuda o tam model ID'si sabitlenir. |
+| `vscodeHarness.modelFamily` | `""` | `pinnedModelId` boşsa ve Chat picker modeli alınamadığında (`auto-fallback`) kullanılacak opsiyonel model ailesi filtresi (ör. `gpt-4o`, `claude-3.5-sonnet`). |
 
 ---
 
 ## 4. Graph UI Görünümleri (`http://127.0.0.1:8765`)
 
-- **Üst Bar Görünümleri:** `Execution DAG` · `Architecture` · `Pipelines` (arama, 📌 pinleme, Chat Export import) · `Executions` (All/Passed/Failed/Running filtre, 10–15/sayfa, on-demand log) · `Diagnostics` (Backend, Neo4j, Playwright, VS Code Extension heartbeat, aktif MCP'ler, `SKILL.md` ve repo erişim durumu).
+- **Görev Şablonları:** Üstteki `Repo` / `Group` / `Project` şablon butonları artık manifestteki (`manifest.project.taskTemplates`) şablonları yükler ve **Project** sekmesinden özelleştirilebilir (`{repo}`, `{group}` değişkenleri desteklenir).
+- **Üst Bar Görünümleri:** `Execution DAG` · `Architecture` (kontrat odaklı yerleşim: `db.*` bağımlılıkları bağlı oldukları reponun tam üstüne/altına koyu pill kenar etiketleriyle hizalanır) · `Pipelines` (arama, 📌 pinleme, Chat Export/JSON import) · `Executions` (All/Passed/Failed/Running filtre, 10–15/sayfa, on-demand log) · `Diagnostics` (Backend, Neo4j, Playwright, VS Code Extension model kaynağı, Active Skills + global fallback instruction algılama, Configured Repos, en altta aramalı/gruplu MCP Tools & Gate Fallbacks).
 - **Çoklu Koşu Çubuğu:** Birden fazla paralel koşu aktifken üstte **`Active Parallel Runs`** butonları çıkar; tek tıkla koşular arasında geçiş yapılır.
-- **Sağ Çekmece Sekmeleri:** `Inspector` (cross-run kontrat uyarıları, gate bulguları, diff, on-demand log) · `False Positives` (Repo/Tool/Tip/URL filtreli read-only audit listesi) · `Memory` · `Project` (Proje tipi, business açıklaması, high-level tag/guardrail + repo bazlı `devUrl`, Sonar/Fortify aç-kapa + `Auto-Extract Info`).
+- **Sağ Çekmece Sekmeleri:** `Inspector` (cross-run kontrat uyarıları, gate bulguları, diff, on-demand log) · `False Positives` (Repo/Tool/Tip/URL filtreli read-only audit listesi) · `Memory` (`Scan Repos (AGENTS.md)` butonu dahil) · `Project` (Proje tipi, business açıklaması, taskTemplates, dış bağımlılık ekleme/tarama, repo bazlı `devUrl`, Sonar/Fortify aç-kapa + `Auto-Extract Info`).
 
 ---
 
 ## 5. Backend REST & WebSocket Uç Noktaları
 
 - `GET /api/health` · `GET /api/diagnostics` · `POST /api/diagnostics/vscode`
-- `GET /api/manifest` · `PUT /api/manifest/project` · `PUT /api/manifest/repos/{repo_key}` · `POST /api/manifest/repos/extract` · `POST /api/manifest/discover` · `POST /api/manifest/apply`
+- `GET /api/manifest` · `PUT /api/manifest/project` · `PUT /api/manifest/repos/{repo_key}` · `DELETE /api/manifest/repos/{repo_key}` · `POST /api/manifest/repos/extract` · `POST /api/manifest/discover` · `POST /api/manifest/apply`
+- `POST /api/manifest/dependencies` · `DELETE /api/manifest/dependencies/{db_key}` · `POST /api/manifest/dependencies/discover` · `POST /api/manifest/contracts` · `DELETE /api/manifest/contracts/{idx}`
 - `POST /api/runs` · `GET /api/runs` · `GET /api/runs/{run_id}` · `GET /api/runs/{run_id}/next` · `GET /api/runs/{run_id}/nodes/{node_id}/logs`
 - `POST /api/runs/{run_id}/nodes/{node_id}/status` · `override` · `verify` · `gates` · `pause` · `resume` · `context/{node_id}`
 - `GET /api/executions` · `GET /api/reports/false-positives`
 - `GET/POST/DELETE /api/pipelines` · `POST /api/pipelines/{id}/pin`
-- `GET/POST/DELETE /api/memory` · `POST /api/memory/sync`
+- `GET/POST/DELETE /api/memory` · `POST /api/memory/sync` · `POST /api/memory/bootstrap`
 - `POST /api/history/import` · `GET/POST /api/tasks/queue` · `POST /api/browser/inspect`
 - `WS /ws` (`GRAPH_UPDATE`, `MEMORY_UPDATE`, `MANIFEST_UPDATE`, `TASK_REQUESTED`, `DIAGNOSTICS_UPDATE`)
 

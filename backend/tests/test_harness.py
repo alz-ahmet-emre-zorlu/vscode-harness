@@ -828,3 +828,143 @@ def test_memory_bootstrap_scans_agents_md_and_repos(
         assert "Expose Swagger OpenAPI docs." in all_content
         assert "SECRET_TOKEN" not in all_content
         assert "must_never_be_imported" not in all_content
+
+
+def test_global_copilot_instructions_fallback_in_context_and_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.config import load_settings
+
+    monkeypatch.delenv("HARNESS_MANIFEST_PATH", raising=False)
+    shutil.copy(REPO_ROOT / "architecture.manifest.json", tmp_path / "architecture.manifest.json")
+
+    global_instr = tmp_path / "global-copilot-instructions.md"
+    global_instr.write_text("Global Rule: Always log correlationId on BFF responses.", encoding="utf-8")
+
+    app = create_app(settings=load_settings(workspace_root=tmp_path))
+    with TestClient(app) as client:
+        # Simulate extension heartbeat reporting VS Code global instruction path.
+        hb = client.post(
+            "/api/diagnostics/vscode",
+            json={
+                "copilot_model": "Allianz Custom Model (allianz-llm)",
+                "model_source": "chat-picker",
+                "available_models": ["allianz-llm", "claude-haiku-5.5"],
+                "global_instruction_files": [str(global_instr)],
+            },
+        )
+        assert hb.status_code == 200
+
+        diag = client.get("/api/diagnostics").json()
+        assert diag["vscode"]["heartbeat"]["model_source"] == "chat-picker"
+        assert any(s["scope"] == "global" and s["exists"] for s in diag["skills"])
+
+        run = client.post(
+            "/api/runs",
+            json={
+                "goal": "Check context injection",
+                "nodes": [{"id": "g1", "title": "Check", "repo": "bff"}],
+            },
+        ).json()
+        ctx = client.post(f"/api/runs/{run['id']}/context/g1", json={}).json()
+        assert "Always log correlationId on BFF responses." in ctx["prompt_context"]
+
+
+def test_task_templates_persist_to_local_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.config import load_settings
+
+    monkeypatch.delenv("HARNESS_MANIFEST_PATH", raising=False)
+    shutil.copy(REPO_ROOT / "architecture.manifest.json", tmp_path / "architecture.manifest.json")
+
+    app = create_app(settings=load_settings(workspace_root=tmp_path))
+    with TestClient(app) as client:
+        resp = client.put(
+            "/api/manifest/project",
+            json={
+                "name": "custom-app",
+                "taskTemplates": {
+                    "repo": "[repo:{repo}] CUSTOM REPO TEMPLATE",
+                    "group": "[group:{group}] CUSTOM GROUP TEMPLATE",
+                    "project": "[project] CUSTOM PROJECT TEMPLATE",
+                },
+            },
+        )
+        assert resp.status_code == 200
+        tpl = resp.json()["project"]["taskTemplates"]
+        assert tpl["repo"] == "[repo:{repo}] CUSTOM REPO TEMPLATE"
+
+    local_saved = load_manifest(tmp_path / "architecture.manifest.local.json")
+    assert local_saved.project.taskTemplates.project == "[project] CUSTOM PROJECT TEMPLATE"
+
+
+def test_dependency_discovery_crud_and_history_absorb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.config import load_settings
+
+    monkeypatch.delenv("HARNESS_MANIFEST_PATH", raising=False)
+    shutil.copy(REPO_ROOT / "architecture.manifest.json", tmp_path / "architecture.manifest.json")
+
+    as400_dir = tmp_path / "lp-as400-mcp"
+    as400_dir.mkdir()
+    (as400_dir / "AGENTS.md").write_text(
+        "# AS400 MCP\nConnects to IBM DB2 via ibm_db for AS400 ledger queries.", encoding="utf-8"
+    )
+    (as400_dir / ".env").write_text("DB2_PASS=topsecret_never_leak\n", encoding="utf-8")
+
+    app = create_app(settings=load_settings(workspace_root=tmp_path))
+    with TestClient(app) as client:
+        client.post(
+            "/api/manifest/apply",
+            json={
+                "repos": {
+                    "as400-mcp": {
+                        "label": "lp-as400-mcp",
+                        "path": "lp-as400-mcp",
+                        "stack": "Python",
+                    }
+                },
+                "replace_existing": True,
+            },
+        )
+
+        disc = client.post("/api/manifest/dependencies/discover")
+        assert disc.status_code == 200
+        body = disc.json()
+        assert "db2" in body["added_databases"]
+        assert any(
+            c["from"] == "db.db2" and c["to"] == "as400-mcp"
+            for c in body["manifest"]["contracts"]
+        )
+
+        # Manual dependency upsert & delete.
+        up = client.post(
+            "/api/manifest/dependencies",
+            json={
+                "key": "redis",
+                "label": "Redis Cache",
+                "connected_repos": ["as400-mcp"],
+                "contract_description": "Response cache",
+            },
+        )
+        assert up.status_code == 200
+        assert "redis" in up.json()["databases"]
+
+        deleted = client.delete("/api/manifest/dependencies/redis")
+        assert deleted.status_code == 200
+        assert "redis" not in deleted.json()["databases"]
+
+        # History import absorbing extra database + contract.
+        imp = client.post(
+            "/api/history/import",
+            json={
+                "memories": [{"scope": "as400-mcp", "title": "DB2 Pool", "content": "Use pooling"}],
+                "databases": {"kafka": {"label": "Kafka", "role": "Async audit events"}},
+                "contracts": [{"from": "db.kafka", "to": "as400-mcp", "description": "Audit stream"}],
+            },
+        )
+        assert imp.status_code == 200
+        assert imp.json()["dependencies_added"] == 1
+        assert imp.json()["contracts_added"] == 1

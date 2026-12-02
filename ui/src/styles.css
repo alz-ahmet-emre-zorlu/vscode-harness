@@ -378,3 +378,27 @@ pre.diff-box {
   flex-direction: column;
   gap: 8px;
 }
+
+details.tool-group {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  background: rgba(15, 23, 42, 0.65);
+}
+
+details.tool-group summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 12px;
+  user-select: none;
+}
+
+details.tool-group[open] summary {
+  margin-bottom: 8px;
+}
+
+.pill.active-filter {
+  border-color: var(--accent);
+  color: #e0f2fe;
+  background: rgba(2, 132, 199, 0.35);
+}

@@ -159,6 +159,11 @@ export interface Manifest {
     businessDescription?: string;
     tags?: string[];
     customInstructions?: string;
+    taskTemplates?: {
+      repo: string;
+      group: string;
+      project: string;
+    };
     maxRetries: number;
     llmLimits: {
       maxInputTokens: number;
@@ -217,9 +222,12 @@ export interface DiagnosticsReport {
     heartbeat: {
       extension_version: string;
       copilot_model: string;
+      model_source?: string;
+      available_models?: string[];
       max_concurrent_requests: number;
       input_token_soft_cap: number;
       workspace_folders: string[];
+      global_instruction_files?: string[];
       discovered_tools: Array<{ name: string; category: string; description: string }>;
       updated_at: string;
     } | null;

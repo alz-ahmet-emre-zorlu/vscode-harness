@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .memory import MemoryStore
 from .models import ContextBuildResponse, DagNode, Manifest, MemoryScope
+from .repo_discovery import find_global_copilot_instructions
 
 CHARS_PER_TOKEN = 4
 MAX_SKILL_FILE_CHARS = 6000
@@ -29,6 +30,7 @@ class HierarchicalContextBuilder:
         self.manifest = manifest
         self.memory_store = memory_store
         self.workspace_root = workspace_root
+        self.global_instruction_paths: list[str] = []
 
     def _target_scope(self, repo: str) -> MemoryScope:
         if repo in self.manifest.repos:
@@ -47,14 +49,18 @@ class HierarchicalContextBuilder:
     def _load_skill_snippets(self, repo: str) -> list[str]:
         snippets: list[str] = []
         seen: set[Path] = set()
+        has_local_copilot_instructions = False
 
         def try_read(base: Path | None, rel_path: str) -> None:
+            nonlocal has_local_copilot_instructions
             if base is None:
                 return
             candidate = (base / rel_path).resolve()
             if candidate in seen or not candidate.is_file():
                 return
             seen.add(candidate)
+            if rel_path.endswith("copilot-instructions.md") or rel_path.endswith(".instructions.md"):
+                has_local_copilot_instructions = True
             text = candidate.read_text(encoding="utf-8", errors="ignore")[:MAX_SKILL_FILE_CHARS]
             if text.strip():
                 snippets.append(f"### Skill: {rel_path}\n{text.strip()}")
@@ -65,9 +71,20 @@ class HierarchicalContextBuilder:
         repo_cfg = self.manifest.repos.get(repo)
         if repo_cfg is not None:
             repo_root = self._resolve_repo_root(repo)
+            try_read(repo_root, ".github/copilot-instructions.md")
             for repo_skill in repo_cfg.skills:
                 try_read(repo_root, repo_skill)
                 try_read(self.workspace_root, repo_skill)
+
+        # Fall back to global user-level Copilot instructions if project/repo has none.
+        if not has_local_copilot_instructions:
+            for gpath in find_global_copilot_instructions(self.global_instruction_paths):
+                if gpath in seen:
+                    continue
+                seen.add(gpath)
+                text = gpath.read_text(encoding="utf-8", errors="ignore")[:MAX_SKILL_FILE_CHARS]
+                if text.strip():
+                    snippets.append(f"### Global Skill: {gpath.name}\n{text.strip()}")
 
         return snippets
 

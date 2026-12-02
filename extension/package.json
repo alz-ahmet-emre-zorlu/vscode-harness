@@ -35,6 +35,10 @@
       {
         "command": "vscode-harness.syncDiagnostics",
         "title": "Harness: Refresh Diagnostics to Backend"
+      },
+      {
+        "command": "vscode-harness.selectModel",
+        "title": "Harness: Select Model"
       }
     ],
     "chatParticipants": [
@@ -101,10 +105,15 @@
           "default": 32000,
           "description": "Target output token budget."
         },
+        "vscodeHarness.pinnedModelId": {
+          "type": "string",
+          "default": "",
+          "description": "Optional exact model ID to pin across all Harness runs. Leave empty to automatically follow the model selected in VS Code Copilot Chat."
+        },
         "vscodeHarness.modelFamily": {
           "type": "string",
           "default": "",
-          "description": "Optional Copilot model family filter; empty auto-selects the first available Copilot model."
+          "description": "Optional fallback model family filter when pinnedModelId is empty and no Chat picker model is active."
         }
       }
     }

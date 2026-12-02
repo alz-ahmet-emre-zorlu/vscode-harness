@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Callable
 
 from .models import (
     CompanyLibraryPolicy,
+    ContractEdge,
+    DatabaseConfig,
     DiscoveredRepo,
     DiscoveryResult,
     Manifest,
@@ -470,3 +473,188 @@ def extract_project_memories(
             entries.extend(_collect_doc_memories(repo_dir, repo_docs, repo_key, repo_cfg.label))
 
     return entries, repos_scanned
+
+
+def find_global_copilot_instructions(extra_paths: list[str] | None = None) -> list[Path]:
+    """Locate user-level global Copilot instruction files across OS/VS Code locations."""
+    candidates: list[Path] = []
+    for raw in extra_paths or []:
+        if not raw or not raw.strip():
+            continue
+        p = Path(raw.strip()).expanduser()
+        if p.is_file():
+            candidates.append(p)
+        elif p.is_dir():
+            candidates.append(p / "copilot-instructions.md")
+            candidates.extend(sorted(p.glob("*.instructions.md"))[:6])
+
+    user_dirs: list[Path] = []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        user_dirs.extend([Path(appdata) / "Code" / "User", Path(appdata) / "Code - Insiders" / "User"])
+    home = Path.home()
+    user_dirs.extend(
+        [
+            home / "Library" / "Application Support" / "Code" / "User",
+            home / "Library" / "Application Support" / "Code - Insiders" / "User",
+            home / ".config" / "Code" / "User",
+            home / ".config" / "Code - Insiders" / "User",
+        ]
+    )
+
+    for udir in user_dirs:
+        candidates.append(udir / "copilot-instructions.md")
+        prompts_dir = udir / "prompts"
+        if prompts_dir.is_dir():
+            candidates.extend(sorted(prompts_dir.glob("*.instructions.md"))[:6])
+
+    candidates.append(home / ".copilot" / "copilot-instructions.md")
+
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if (
+            resolved in seen
+            or resolved.name.startswith(".env")
+            or not resolved.is_file()
+        ):
+            continue
+        seen.add(resolved)
+        found.append(resolved)
+        if len(found) >= 8:
+            break
+    return found
+
+
+DEPENDENCY_SIGNATURES: dict[str, dict[str, object]] = {
+    "db2": {
+        "label": "IBM DB2 (AS400)",
+        "role": "IBM i / AS400 DB2 queries & schemas",
+        "uriEnv": "DB2_DSN",
+        "patterns": (r"\bdb2\b", r"\bibm_db\b", r"\bjt400\b", r"\bas400\b", r"\bibmi\b"),
+    },
+    "neo4j": {
+        "label": "Neo4j",
+        "role": "Graph & service/code dependencies",
+        "uriEnv": "NEO4J_URI",
+        "patterns": (r"\bneo4j\b", r"\bcypher\b"),
+    },
+    "postgres": {
+        "label": "PostgreSQL",
+        "role": "Relational data, logs & metrics",
+        "uriEnv": "POSTGRES_RO_URI",
+        "patterns": (r"\bpostgres(?:ql)?\b", r"\bpsycopg2?\b", r"\basyncpg\b"),
+    },
+    "redis": {
+        "label": "Redis",
+        "role": "Cache & ephemeral session state",
+        "uriEnv": "REDIS_URL",
+        "patterns": (r"\bredis\b", r"\bioredis\b"),
+    },
+    "kafka": {
+        "label": "Apache Kafka",
+        "role": "Event streaming & async topics",
+        "uriEnv": "KAFKA_BROKERS",
+        "patterns": (r"\bkafka\b", r"\bconfluent-kafka\b"),
+    },
+    "oracle": {
+        "label": "Oracle DB",
+        "role": "Enterprise relational store",
+        "uriEnv": "ORACLE_DSN",
+        "patterns": (r"\boracledb\b", r"\bcx_oracle\b", r"\bojdbc\b", r"\boracle\s+db\b"),
+    },
+    "mssql": {
+        "label": "SQL Server",
+        "role": "Microsoft SQL Server store",
+        "uriEnv": "MSSQL_URL",
+        "patterns": (r"\bpymssql\b", r"\bpyodbc\b", r"\bmssql\b", r"\bsqlserver\b"),
+    },
+    "mongodb": {
+        "label": "MongoDB",
+        "role": "Document store",
+        "uriEnv": "MONGODB_URI",
+        "patterns": (r"\bmongodb\b", r"\bpymongo\b", r"\bmongoose\b"),
+    },
+    "rabbitmq": {
+        "label": "RabbitMQ",
+        "role": "AMQP message broker",
+        "uriEnv": "RABBITMQ_URL",
+        "patterns": (r"\brabbitmq\b", r"\bpika\b", r"\bamqp\b"),
+    },
+}
+
+DEPENDENCY_SCAN_FILES = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    "README.md",
+    "SKILL.md",
+    "requirements.txt",
+    "pyproject.toml",
+    "package.json",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "src/main/resources/application.yml",
+    "src/main/resources/application.yaml",
+    "src/main/resources/application.properties",
+)
+
+
+def discover_dependencies_from_repos(
+    manifest: Manifest,
+    workspace_root: Path,
+    resolve_repo_dir: Callable[[str], Path],
+) -> tuple[dict[str, DatabaseConfig], list[ContractEdge]]:
+    """Scan non-secret docs, dependency manifests, and .env.example keys for external DB/broker dependencies."""
+    databases: dict[str, DatabaseConfig] = {}
+    contracts: list[ContractEdge] = []
+    seen_edges: set[tuple[str, str]] = set()
+
+    for repo_key, repo_cfg in manifest.repos.items():
+        repo_dir = resolve_repo_dir(repo_key)
+        if not repo_dir.is_dir():
+            continue
+
+        text_chunks: list[str] = []
+        candidates = list(dict.fromkeys([*DEPENDENCY_SCAN_FILES, *repo_cfg.skills]))
+        for rel in candidates:
+            p = (repo_dir / rel).resolve()
+            if p.name.startswith(".env") or not p.is_file():
+                continue
+            text_chunks.append(p.read_text(encoding="utf-8", errors="ignore")[:8000])
+
+        # Only read key names from .env.example/.env.template, never .env secrets.
+        env_keys = _extract_env_keys(repo_dir)
+        if env_keys:
+            text_chunks.append(" ".join(env_keys))
+
+        combined = "\n".join(text_chunks)
+        if not combined.strip():
+            continue
+
+        for dep_key, spec in DEPENDENCY_SIGNATURES.items():
+            patterns = spec["patterns"]
+            assert isinstance(patterns, tuple)
+            if any(re.search(pat, combined, flags=re.IGNORECASE) for pat in patterns):
+                if dep_key not in databases:
+                    databases[dep_key] = DatabaseConfig(
+                        label=str(spec["label"]),
+                        role=str(spec["role"]),
+                        uriEnv=str(spec["uriEnv"]),
+                    )
+                edge_pair = (f"db.{dep_key}", repo_key)
+                if edge_pair not in seen_edges:
+                    seen_edges.add(edge_pair)
+                    contracts.append(
+                        ContractEdge(
+                            source=edge_pair[0],
+                            to=edge_pair[1],
+                            description=str(spec["role"]),
+                        )
+                    )
+
+    return databases, contracts
