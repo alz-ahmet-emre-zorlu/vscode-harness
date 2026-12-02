@@ -200,6 +200,16 @@ export function App() {
     Record<string, { devUrl: string; sonar: RepoToolConfig; fortify: RepoToolConfig }>
   >({});
   const [repoNotice, setRepoNotice] = useState("");
+  const [scanPathsText, setScanPathsText] = useState("");
+  const [discoveredCandidates, setDiscoveredCandidates] = useState<
+    Array<{
+      selected: boolean;
+      key: string;
+      config: Record<string, unknown>;
+      evidence: string[];
+    }>
+  >([]);
+  const [replaceExistingRepos, setReplaceExistingRepos] = useState(false);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsReport | null>(null);
 
   const [projName, setProjName] = useState("");
@@ -616,6 +626,73 @@ export function App() {
     if (res.ok) {
       setManifest(await res.json());
       setRepoNotice("Extracted repo configs");
+      setTimeout(() => setRepoNotice(""), 2500);
+    }
+  }
+
+  async function scanParentFolders() {
+    const rawPaths = scanPathsText
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const fallbackFolders = diagnostics?.vscode.heartbeat?.workspace_folders ?? [];
+    const paths = rawPaths.length > 0 ? rawPaths : fallbackFolders;
+    if (paths.length === 0) {
+      setRepoNotice("Enter parent or repo path(s) to scan");
+      return;
+    }
+    const res = await fetch(`${apiBase}/api/manifest/discover`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths, scan_children: true }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setDiscoveredCandidates(
+        (data.repos ?? []).map(
+          (r: { suggested_key: string; config: Record<string, unknown>; evidence: string[] }) => ({
+            selected: true,
+            key: r.suggested_key,
+            config: r.config,
+            evidence: r.evidence ?? [],
+          })
+        )
+      );
+      setRepoNotice(`Found ${(data.repos ?? []).length} candidate(s)`);
+    }
+  }
+
+  async function applySelectedRepos() {
+    const reposPayload: Record<string, Record<string, unknown>> = {};
+    for (const c of discoveredCandidates) {
+      if (c.selected && c.key.trim()) {
+        reposPayload[c.key.trim()] = c.config;
+      }
+    }
+    if (Object.keys(reposPayload).length === 0) {
+      setRepoNotice("Select at least one repo");
+      return;
+    }
+    const res = await fetch(`${apiBase}/api/manifest/apply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ repos: reposPayload, replace_existing: replaceExistingRepos }),
+    });
+    if (res.ok) {
+      setManifest(await res.json());
+      setDiscoveredCandidates([]);
+      setRepoNotice(`Applied ${Object.keys(reposPayload).length} repo(s)`);
+      setTimeout(() => setRepoNotice(""), 3000);
+    }
+  }
+
+  async function removeManifestRepo(repoKey: string) {
+    const res = await fetch(`${apiBase}/api/manifest/repos/${encodeURIComponent(repoKey)}`, {
+      method: "DELETE",
+    });
+    if (res.ok) {
+      setManifest(await res.json());
+      setRepoNotice(`Removed ${repoKey}`);
       setTimeout(() => setRepoNotice(""), 2500);
     }
   }
@@ -1585,6 +1662,68 @@ export function App() {
               </div>
 
               <div>
+                <h4 className="section-title">Discover &amp; Select Repos (Parent / Multi-Folder)</h4>
+                <div className="card col">
+                  <textarea
+                    rows={2}
+                    value={scanPathsText}
+                    onChange={(e) => setScanPathsText(e.target.value)}
+                    placeholder="One or more parent/repo paths (e.g. C:\Projects or D:\OtherRepo)..."
+                  />
+                  <div className="row">
+                    <button onClick={scanParentFolders}>Scan Folders</button>
+                    <label className="row">
+                      <input
+                        type="checkbox"
+                        checked={replaceExistingRepos}
+                        onChange={(e) => setReplaceExistingRepos(e.target.checked)}
+                      />
+                      Replace existing
+                    </label>
+                  </div>
+                  {discoveredCandidates.length > 0 && (
+                    <div className="col">
+                      {discoveredCandidates.map((c, idx) => (
+                        <div key={`${String(c.config.path)}-${idx}`} className="card col">
+                          <div className="row">
+                            <input
+                              type="checkbox"
+                              checked={c.selected}
+                              onChange={(e) =>
+                                setDiscoveredCandidates((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx ? { ...item, selected: e.target.checked } : item
+                                  )
+                                )
+                              }
+                            />
+                            <input
+                              style={{ width: 95 }}
+                              value={c.key}
+                              onChange={(e) =>
+                                setDiscoveredCandidates((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx ? { ...item, key: e.target.value } : item
+                                  )
+                                )
+                              }
+                            />
+                            <strong>{String(c.config.label ?? "")}</strong>
+                          </div>
+                          <span className="node-sub">
+                            {String(c.config.stack ?? "")} · {String(c.config.path ?? "")}
+                          </span>
+                        </div>
+                      ))}
+                      <button className="active" onClick={applySelectedRepos}>
+                        Apply Selected Repos
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div>
                 <div className="row" style={{ justifyContent: "space-between" }}>
                   <h4 className="section-title">Per-Repo URLs, Sonar &amp; Fortify</h4>
                   <button onClick={extractRepoCriticalInfo}>Auto-Extract Info</button>
@@ -1713,9 +1852,12 @@ export function App() {
                         />
                       )}
 
-                      <button onClick={() => saveRepoSettings(repoKey)}>
-                        Save {repoKey} Settings
-                      </button>
+                      <div className="row">
+                        <button onClick={() => saveRepoSettings(repoKey)}>
+                          Save {repoKey} Settings
+                        </button>
+                        <button onClick={() => removeManifestRepo(repoKey)}>Remove</button>
+                      </div>
                     </div>
                   ))}
                 </div>

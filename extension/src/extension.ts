@@ -139,25 +139,54 @@ export function activate(context: vscode.ExtensionContext): void {
         }
 
         if (command === "init") {
-          stream.progress("Scanning workspace folders for AGENTS.md, package.json, pom.xml, pyproject.toml...");
+          stream.progress("Scanning workspace / parent folders for repositories...");
           const { discovered } = await bridge.discoverAndApplyWorkspace();
           if (discovered.length === 0) {
-            stream.markdown("No workspace folders detected.");
+            stream.markdown("No candidate repositories detected in open workspace folders.");
             return;
           }
 
           if (prompt.toLowerCase().startsWith("apply")) {
+            const rawArgs = prompt.slice(5).trim();
             const reposPayload: Record<string, Record<string, unknown>> = {};
-            for (const item of discovered) {
-              reposPayload[item.suggested_key] = item.config;
+
+            if (!rawArgs) {
+              for (const item of discovered) {
+                reposPayload[item.suggested_key] = item.config;
+              }
+            } else {
+              const tokens = rawArgs.split(/\s+/).filter(Boolean);
+              for (const tok of tokens) {
+                const [selector, customKey] = tok.includes("=")
+                  ? tok.split("=", 2)
+                  : [tok, ""];
+                const match = discovered.find(
+                  (d) =>
+                    String(d.config.label ?? "").toLowerCase() === selector.toLowerCase() ||
+                    d.suggested_key.toLowerCase() === selector.toLowerCase()
+                );
+                if (match) {
+                  const targetKey = customKey.trim() || match.suggested_key;
+                  reposPayload[targetKey] = match.config;
+                }
+              }
             }
+
+            const appliedKeys = Object.keys(reposPayload);
+            if (appliedKeys.length === 0) {
+              stream.markdown(
+                "No discovered repositories matched your selection. Run `@harness /init` to list candidates."
+              );
+              return;
+            }
+
             await bridge.requestJson("/api/manifest/apply", {
               method: "POST",
               body: JSON.stringify({ repos: reposPayload, replace_existing: true }),
             });
             stream.markdown(
-              `Applied **${discovered.length}** repos to \`architecture.manifest.json\`: ${discovered
-                .map((d) => `\`${d.suggested_key}\``)
+              `Saved **${appliedKeys.length}** repo(s) to \`architecture.manifest.local.json\`: ${appliedKeys
+                .map((k) => `\`${k}\``)
                 .join(", ")}.`
             );
             return;
@@ -165,10 +194,12 @@ export function activate(context: vscode.ExtensionContext): void {
 
           const lines = discovered.map(
             (d) =>
-              `- **\`${d.suggested_key}\`** (${String(d.config.stack ?? "")}) — evidence: ${d.evidence.join(", ") || "folder"}`
+              `- **\`${String(d.config.label ?? d.suggested_key)}\`** -> suggested key \`${d.suggested_key}\` (${String(d.config.stack ?? "")}) — path: \`${String(d.config.path ?? "")}\``
           );
           stream.markdown(
-            `Detected **${discovered.length}** workspace repo(s):\n${lines.join("\n")}\n\nRun \`@harness /init apply\` to save these tags into \`architecture.manifest.json\`.`
+            `Detected **${discovered.length}** candidate repo(s):\n${lines.join("\n")}\n\n` +
+              `To include all: \`@harness /init apply\`\n` +
+              `To pick specific folders/tags (e.g. when multiple projects share a parent folder): \`@harness /init apply folderA=ui folderB=bff\` — or select them in the Graph UI **Project** tab.`
           );
           return;
         }

@@ -1,3 +1,4 @@
+import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
 import { CopilotLlmClient } from "./llmClient";
@@ -309,7 +310,7 @@ export class OrchestratorBridge {
         fortify?: { mcpKeywords?: string[] };
         standards?: { mcpKeywords?: string[] };
       };
-      repos?: Record<string, { routes?: string[]; devUrl?: string }>;
+      repos?: Record<string, { path?: string; routes?: string[]; devUrl?: string }>;
     }>("/api/manifest");
 
     const gateKeywords: GateKeywords = {
@@ -353,9 +354,9 @@ export class OrchestratorBridge {
         }),
       });
 
-      const repoFolder = this.resolveWorkspaceFolder(node.repo);
+      const repoRoot = this.resolveRepoRootPath(node.repo, manifest.repos);
       const tools = discoverActiveLmTools(gateKeywords);
-      const diagnostics = collectWorkspaceDiagnostics(repoFolder?.uri.fsPath);
+      const diagnostics = collectWorkspaceDiagnostics(repoRoot);
       const toolNotes = formatToolAndDiagnosticContext(tools, diagnostics);
 
       const ctx = await this.requestJson<{
@@ -406,7 +407,8 @@ export class OrchestratorBridge {
               const applied = await this.applyWorkspaceFile(
                 node.repo,
                 fileEdit.path,
-                fileEdit.content
+                fileEdit.content,
+                manifest.repos
               );
               if (applied) {
                 changedFiles.push(applied);
@@ -456,7 +458,7 @@ export class OrchestratorBridge {
       });
 
       // Merge any fresh IDE diagnostics (SonarLint/ESLint/Checkstyle) after edits.
-      const postEditDiags = collectWorkspaceDiagnostics(repoFolder?.uri.fsPath);
+      const postEditDiags = collectWorkspaceDiagnostics(repoRoot);
       if (postEditDiags.length > 0 && gateFindings.length === 0) {
         for (const d of postEditDiags.slice(0, 10)) {
           gateFindings.push({
@@ -518,17 +520,39 @@ export class OrchestratorBridge {
     });
   }
 
-  private resolveWorkspaceFolder(repo: string): vscode.WorkspaceFolder | undefined {
-    const folders = vscode.workspace.workspaceFolders;
-    if (!folders || folders.length === 0) {
-      return undefined;
+  private resolveRepoRootPath(
+    repo: string,
+    manifestRepos?: Record<string, { path?: string }>
+  ): string | undefined {
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    const configuredPath = manifestRepos?.[repo]?.path?.trim();
+    if (configuredPath) {
+      if (path.isAbsolute(configuredPath) && fs.existsSync(configuredPath)) {
+        return path.resolve(configuredPath);
+      }
+      for (const f of folders) {
+        const candidate = path.resolve(f.uri.fsPath, configuredPath);
+        if (fs.existsSync(candidate)) {
+          return candidate;
+        }
+      }
     }
+
     const exact = folders.find((f) => f.name.toLowerCase() === repo.toLowerCase());
     if (exact) {
-      return exact;
+      return path.resolve(exact.uri.fsPath);
     }
-    if (folders.length === 1 && (repo === "project" || repo === folders[0].name)) {
-      return folders[0];
+
+    // Support staying in a parent folder (e.g. C:\Projects with subfolder C:\Projects\ui).
+    for (const f of folders) {
+      const sub = path.join(f.uri.fsPath, repo);
+      if (fs.existsSync(sub) && fs.statSync(sub).isDirectory()) {
+        return path.resolve(sub);
+      }
+    }
+
+    if (folders.length === 1 && repo === "project") {
+      return path.resolve(folders[0].uri.fsPath);
     }
     return undefined;
   }
@@ -536,16 +560,16 @@ export class OrchestratorBridge {
   private async applyWorkspaceFile(
     repo: string,
     relPath: string,
-    content: string
+    content: string,
+    manifestRepos?: Record<string, { path?: string }>
   ): Promise<string | null> {
-    const matchingFolder = this.resolveWorkspaceFolder(repo);
-    if (!matchingFolder) {
+    const rootFs = this.resolveRepoRootPath(repo, manifestRepos);
+    if (!rootFs) {
       throw new Error(
-        `No workspace folder matches target repo '${repo}'. Ensure the multi-root workspace contains a folder named '${repo}'.`
+        `No folder or manifest path matches target repo '${repo}'. Run '@harness /init' or configure its path in the UI Project tab.`
       );
     }
 
-    const rootFs = path.resolve(matchingFolder.uri.fsPath);
     const resolved = path.resolve(rootFs, relPath);
 
     if (resolved !== rootFs && !resolved.startsWith(rootFs + path.sep)) {

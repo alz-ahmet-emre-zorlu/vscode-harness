@@ -630,3 +630,43 @@ def test_dotenv_expands_pc_env_references(
     settings = load_settings(workspace_root=tmp_path)
     assert settings.ldap_user == "jdoe"
     assert settings.neo4j_password == "neo-pass-123"
+
+
+def test_parent_folder_discovery_and_selective_apply_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.config import load_settings
+
+    monkeypatch.delenv("HARNESS_MANIFEST_PATH", raising=False)
+    parent = tmp_path / "workspace-parent"
+    parent.mkdir()
+    shutil.copy(REPO_ROOT / "architecture.manifest.json", parent / "architecture.manifest.json")
+
+    # Project A repos + unrelated folders inside the same parent directory.
+    (parent / "proj-a-ui").mkdir()
+    (parent / "proj-a-ui" / "package.json").write_text('{"dependencies":{"@angular/core":"22.0.0"}}', encoding="utf-8")
+    (parent / "proj-b-api").mkdir()
+    (parent / "proj-b-api" / "pyproject.toml").write_text('[project]\ndependencies=["fastapi"]', encoding="utf-8")
+    (parent / "node_modules" / "pkg").mkdir(parents=True)
+    (parent / "vscode-harness" / "backend" / "harness").mkdir(parents=True)
+    (parent / "vscode-harness" / "extension").mkdir(parents=True)
+
+    app = create_app(settings=load_settings(workspace_root=parent))
+    with TestClient(app) as client:
+        disc = client.post("/api/manifest/discover", json={"paths": [str(parent)]}).json()
+        labels = [r["config"]["label"] for r in disc["repos"]]
+        assert labels == ["proj-a-ui", "proj-b-api"]
+
+        # Selectively apply ONLY proj-a-ui (excluding proj-b-api).
+        chosen = disc["repos"][0]
+        applied = client.post(
+            "/api/manifest/apply",
+            json={"repos": {"ui": chosen["config"]}, "replace_existing": True},
+        )
+        assert applied.status_code == 200
+        assert list(applied.json()["repos"].keys()) == ["ui"]
+
+        # Remove repo via DELETE endpoint.
+        deleted = client.delete("/api/manifest/repos/ui")
+        assert deleted.status_code == 200
+        assert deleted.json()["repos"] == {}

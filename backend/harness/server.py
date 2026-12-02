@@ -249,7 +249,20 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
 
     @app.post("/api/manifest/discover", response_model=DiscoveryResult)
     def discover_manifest_repos(req: DiscoverRequest) -> DiscoveryResult:
-        return discover_workspace_repos(req.paths, workspace_root=cfg.workspace_root)
+        return discover_workspace_repos(
+            req.paths, workspace_root=cfg.workspace_root, scan_children=req.scan_children
+        )
+
+    @app.delete("/api/manifest/repos/{repo_key}")
+    async def delete_manifest_repo(repo_key: str) -> dict[str, Any]:
+        if repo_key not in manifest.repos:
+            raise HTTPException(status_code=404, detail=f"Repo not found: {repo_key}")
+        del manifest.repos[repo_key]
+        persist_manifest()
+        refresh_manifest_dependents()
+        dumped = manifest.model_dump(by_alias=True)
+        await ws_manager.broadcast("MANIFEST_UPDATE", dumped)
+        return dumped
 
     @app.post("/api/manifest/apply")
     async def apply_manifest_repos(req: ApplyDiscoveryRequest) -> dict[str, Any]:

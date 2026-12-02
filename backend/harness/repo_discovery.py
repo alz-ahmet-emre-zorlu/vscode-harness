@@ -262,16 +262,63 @@ def discover_repo(folder_path: Path, workspace_root: Path | None = None) -> Disc
     return DiscoveredRepo(suggested_key=suggested_key, config=cfg, evidence=evidence)
 
 
+IGNORED_DIRS = {
+    ".git",
+    ".harness",
+    ".venv",
+    "venv",
+    "node_modules",
+    "dist",
+    "out",
+    "__pycache__",
+    ".idea",
+    ".vscode",
+}
+
+REPO_MARKER_FILES = (
+    "package.json",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "pyproject.toml",
+    "requirements.txt",
+    "go.mod",
+    "Cargo.toml",
+)
+
+
+def _is_repo_root(root: Path) -> bool:
+    if any((root / m).is_file() for m in REPO_MARKER_FILES):
+        return True
+    return any(root.glob("*.csproj")) or any(root.glob("*.sln"))
+
+
+def _is_candidate_child(child: Path) -> bool:
+    if child.name.startswith(".") or child.name in IGNORED_DIRS:
+        return False
+    # Skip vscode-harness itself when scanning a parent folder containing it.
+    if (child / "backend" / "harness").is_dir() and (child / "extension").is_dir():
+        return False
+    if _is_repo_root(child):
+        return True
+    return any((child / marker).exists() for marker in ("AGENTS.md", "SKILL.md", "DESIGN.md", ".git"))
+
+
 def discover_workspace_repos(
-    paths: list[str], workspace_root: Path | None = None
+    paths: list[str],
+    workspace_root: Path | None = None,
+    scan_children: bool = True,
 ) -> DiscoveryResult:
     discovered: list[DiscoveredRepo] = []
     seen_keys: dict[str, int] = {}
-    for raw in paths:
-        p = Path(raw)
-        if not p.exists() or not p.is_dir():
-            continue
-        item = discover_repo(p, workspace_root=workspace_root)
+    seen_paths: set[Path] = set()
+
+    def register(repo_dir: Path) -> None:
+        resolved = repo_dir.resolve()
+        if resolved in seen_paths:
+            return
+        seen_paths.add(resolved)
+        item = discover_repo(resolved, workspace_root=workspace_root)
         key = item.suggested_key
         if key in seen_keys:
             seen_keys[key] += 1
@@ -279,4 +326,22 @@ def discover_workspace_repos(
         else:
             seen_keys[key] = 1
         discovered.append(item)
+
+    for raw in paths:
+        p = Path(raw)
+        if not p.exists() or not p.is_dir():
+            continue
+        if _is_repo_root(p) or not scan_children:
+            register(p)
+        else:
+            children = sorted(
+                (c for c in p.iterdir() if c.is_dir() and _is_candidate_child(c)),
+                key=lambda c: c.name.lower(),
+            )
+            if children:
+                for child in children:
+                    register(child)
+            else:
+                register(p)
+
     return DiscoveryResult(repos=discovered)

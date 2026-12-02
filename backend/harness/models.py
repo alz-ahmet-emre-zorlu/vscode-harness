@@ -338,6 +338,7 @@ class DiscoveredRepo(BaseModel):
 
 class DiscoverRequest(BaseModel):
     paths: list[str] = Field(default_factory=list)
+    scan_children: bool = True
 
 
 class DiscoveryResult(BaseModel):
