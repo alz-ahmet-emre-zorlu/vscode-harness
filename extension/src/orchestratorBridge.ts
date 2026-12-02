@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
-import { CopilotLlmClient } from "./llmClient";
+import { CopilotLlmClient, isRateLimitError, RateLimitExhaustedError } from "./llmClient";
 import {
   collectWorkspaceDiagnostics,
   discoverActiveLmTools,
@@ -64,17 +64,270 @@ interface NodeExecutionOutput {
   gateFindings?: ReportedGateFinding[];
 }
 
+function repairJsonString(raw: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inString) {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      out += ch;
+      continue;
+    }
+    if (inString) {
+      if (ch === "\n") {
+        out += "\\n";
+        continue;
+      }
+      if (ch === "\r") {
+        out += "\\r";
+        continue;
+      }
+      if (ch === "\t") {
+        out += "\\t";
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (code < 0x20) {
+        out += `\\u${code.toString(16).padStart(4, "0")}`;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function extractBalancedJson(raw: string): string {
+  const firstFence = raw.match(/^[\s\S]*?```(?:json)?\s*([\s\S]*)\s*```[\s\S]*$/i);
+  const candidate = firstFence ? firstFence[1].trim() : raw;
+  const start = candidate.indexOf("{");
+  if (start === -1) return candidate.trim();
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < candidate.length; i += 1) {
+    const ch = candidate[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inString) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (!inString) {
+      if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          return candidate.slice(start, i + 1);
+        }
+      }
+    }
+  }
+  const lastEnd = candidate.lastIndexOf("}");
+  if (lastEnd > start) {
+    return candidate.slice(start, lastEnd + 1);
+  }
+  return candidate.trim();
+}
+
 function extractJsonBlock(raw: string): string {
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced) {
-    return fenced[1].trim();
+  return extractBalancedJson(raw);
+}
+
+function parseJsonLenient<T>(raw: string): T {
+  const block = extractBalancedJson(raw);
+  try {
+    return JSON.parse(block) as T;
+  } catch {
+    return JSON.parse(repairJsonString(block)) as T;
   }
-  const start = raw.indexOf("{");
-  const end = raw.lastIndexOf("}");
-  if (start !== -1 && end > start) {
-    return raw.slice(start, end + 1);
+}
+
+function parseNodeExecutionOutput(raw: string): NodeExecutionOutput {
+  const hasBlocks =
+    raw.includes("<<<SUMMARY>>>") ||
+    raw.includes("<<<FILE ") ||
+    raw.includes("<<<META_JSON>>>");
+
+  if (!hasBlocks) {
+    return parseJsonLenient<NodeExecutionOutput>(raw);
   }
-  return raw.trim();
+
+  let summary = "";
+  const sumMatch = raw.match(/<<<SUMMARY>>>([\s\S]*?)<<<END_SUMMARY>>>/);
+  if (sumMatch) {
+    summary = sumMatch[1].trim();
+  }
+
+  const files: PlannedEditFile[] = [];
+  const fileRegex = /<<<FILE\s+path="([^"]+)"\s*>>>\r?\n?([\s\S]*?)<<<END_FILE>>>/g;
+  let match: RegExpExecArray | null;
+  while ((match = fileRegex.exec(raw)) !== null) {
+    const filePath = match[1].trim();
+    const content = match[2].replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+    if (filePath) {
+      files.push({ path: filePath, content });
+    }
+  }
+
+  let contractTouched = false;
+  let learnedMemories: LearnedMemoryItem[] = [];
+  let gateFindings: ReportedGateFinding[] = [];
+  const metaMatch = raw.match(/<<<META_JSON>>>([\s\S]*?)<<<END_META_JSON>>>/);
+  if (metaMatch) {
+    try {
+      const meta = parseJsonLenient<NodeExecutionOutput>(metaMatch[1]);
+      if (!summary && meta.summary) summary = meta.summary;
+      contractTouched = Boolean(meta.contractTouched);
+      learnedMemories = Array.isArray(meta.learnedMemories) ? meta.learnedMemories : [];
+      gateFindings = Array.isArray(meta.gateFindings) ? meta.gateFindings : [];
+    } catch {
+      // Ignore malformed optional metadata block if files/summary succeeded.
+    }
+  }
+
+  return {
+    summary: summary || (files.length > 0 ? `Updated ${files.length} file(s)` : "Applied changes"),
+    contractTouched,
+    files,
+    learnedMemories,
+    gateFindings,
+  };
+}
+
+export interface ChatReferenceBundle {
+  textNotes: string;
+  imageParts: vscode.LanguageModelDataPart[];
+  labels: string[];
+}
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+export async function extractChatReferences(
+  references: readonly vscode.ChatPromptReference[]
+): Promise<ChatReferenceBundle> {
+  const textParts: string[] = [];
+  const imageParts: vscode.LanguageModelDataPart[] = [];
+  const labels: string[] = [];
+
+  for (const ref of references) {
+    const label = ref.modelDescription || ref.id || "attachment";
+    labels.push(label);
+    const val = ref.value as unknown;
+
+    // 1) Binary image attachment (Browser Screenshot / pasted screenshot)
+    if (val && typeof val === "object" && "mimeType" in val && "data" in val) {
+      const bin = val as { mimeType?: string; data?: (() => Thenable<Uint8Array>) | Uint8Array };
+      if (typeof bin.mimeType === "string" && bin.mimeType.startsWith("image/")) {
+        try {
+          const bytes =
+            typeof bin.data === "function" ? await bin.data() : bin.data;
+          if (bytes instanceof Uint8Array && bytes.length > 0) {
+            imageParts.push(vscode.LanguageModelDataPart.image(bytes, bin.mimeType));
+            textParts.push(`[Image attached: ${label} (${bin.mimeType})]`);
+            continue;
+          }
+        } catch {
+          // Fall through to metadata label.
+        }
+      }
+    }
+
+    // 2) Uri attachment (image file, local source file, or integrated browser http URL)
+    if (val instanceof vscode.Uri) {
+      const ext = path.extname(val.fsPath || val.path).toLowerCase();
+      if (val.scheme === "file" && IMAGE_MIME_BY_EXT[ext]) {
+        try {
+          const bytes = await vscode.workspace.fs.readFile(val);
+          imageParts.push(
+            vscode.LanguageModelDataPart.image(bytes, IMAGE_MIME_BY_EXT[ext])
+          );
+          textParts.push(`[Image file attached: ${path.basename(val.fsPath)}]`);
+          continue;
+        } catch {
+          // Ignore unreadable image file.
+        }
+      } else if (val.scheme === "file") {
+        try {
+          const raw = Buffer.from(await vscode.workspace.fs.readFile(val)).toString("utf8");
+          textParts.push(
+            `### Attached File: ${val.fsPath}\n${raw.slice(0, 4000)}`
+          );
+          continue;
+        } catch {
+          textParts.push(`[File reference: ${val.fsPath}]`);
+          continue;
+        }
+      } else {
+        textParts.push(
+          `[Browser/External Reference: ${label} -> ${val.toString(true)}]`
+        );
+        continue;
+      }
+    }
+
+    // 3) Location attachment (editor selection / symbol)
+    if (val instanceof vscode.Location) {
+      try {
+        const doc = await vscode.workspace.openTextDocument(val.uri);
+        const start = Math.max(0, val.range.start.line - 5);
+        const end = Math.min(doc.lineCount - 1, val.range.end.line + 15);
+        const snippet = doc.getText(new vscode.Range(start, 0, end, 2000));
+        textParts.push(
+          `### Attached Location: ${val.uri.fsPath}:${val.range.start.line + 1}\n${snippet.slice(0, 4000)}`
+        );
+        continue;
+      } catch {
+        textParts.push(`[Location reference: ${val.uri.fsPath}]`);
+        continue;
+      }
+    }
+
+    // 4) Text / integrated browser DOM / structured metadata reference
+    if (typeof val === "string") {
+      textParts.push(`### Reference (${label})\n${val.slice(0, 4000)}`);
+    } else if (val != null) {
+      try {
+        const serialized = JSON.stringify(val);
+        textParts.push(`### Reference (${label})\n${serialized.slice(0, 4000)}`);
+      } catch {
+        textParts.push(`[Reference: ${label}]`);
+      }
+    } else {
+      textParts.push(`[Reference: ${label}]`);
+    }
+  }
+
+  return {
+    textNotes: textParts.join("\n\n"),
+    imageParts,
+    labels,
+  };
 }
 
 function asStringList(val: unknown): string[] {
@@ -148,11 +401,85 @@ function normalizePlannedDag(
   return { nodes, edges };
 }
 
+const runSteeringImages = new Map<string, vscode.LanguageModelDataPart[]>();
+
 export class OrchestratorBridge {
   constructor(
     private readonly backendUrl: string,
-    private readonly llm: CopilotLlmClient
+    private readonly llm: CopilotLlmClient,
+    private readonly extensionVersion = "0.3.1"
   ) {}
+
+  attachRunImages(runId: string, parts: vscode.LanguageModelDataPart[]): void {
+    if (!parts.length) return;
+    const prev = runSteeringImages.get(runId) ?? [];
+    runSteeringImages.set(runId, [...prev, ...parts].slice(-4));
+  }
+
+  async steerRun(
+    runId: string,
+    prompt: string,
+    attachments: string[] = [],
+    retryFailed = true
+  ): Promise<{ run: BackendDagRun; target_node_id?: string | null }> {
+    return this.requestJson(`/api/runs/${runId}/steer`, {
+      method: "POST",
+      body: JSON.stringify({
+        prompt,
+        attachments,
+        retry_failed: retryFailed,
+      }),
+    });
+  }
+
+  async enqueueTask(
+    goal: string,
+    source: "chat" | "ui" = "chat",
+    runId?: string
+  ): Promise<{ id: string; goal: string; status: string; run_id?: string | null }> {
+    return this.requestJson("/api/tasks/queue", {
+      method: "POST",
+      body: JSON.stringify({ goal, source, run_id: runId ?? null }),
+    });
+  }
+
+  async startRun(runId: string): Promise<BackendDagRun> {
+    return this.requestJson(`/api/runs/${runId}/start`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  async holdRunAsPlanned(runId: string, reason = ""): Promise<BackendDagRun> {
+    return this.requestJson(`/api/runs/${runId}/plan_hold`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    });
+  }
+
+  async getHandoffPrompt(
+    runId: string
+  ): Promise<{ run_id: string; goal: string; status: string; prompt: string }> {
+    return this.requestJson(`/api/runs/${runId}/handoff`);
+  }
+
+  async listQueue(): Promise<Array<{ id: string; goal: string; status: string; run_id?: string | null }>> {
+    return this.requestJson("/api/tasks/queue");
+  }
+
+  async claimTask(taskId: string, runId?: string): Promise<void> {
+    await this.requestJson(`/api/tasks/queue/${taskId}/claim`, {
+      method: "POST",
+      body: JSON.stringify({ status: "RUNNING", run_id: runId ?? null }),
+    }).catch(() => {});
+  }
+
+  async completeTask(taskId: string, status: "DONE" | "FAILED", runId?: string): Promise<void> {
+    await this.requestJson(`/api/tasks/queue/${taskId}/complete`, {
+      method: "POST",
+      body: JSON.stringify({ status, run_id: runId ?? null }),
+    }).catch(() => {});
+  }
 
   private api(endpoint: string): string {
     return `${this.backendUrl.replace(/\/$/, "")}${endpoint}`;
@@ -389,12 +716,12 @@ export class OrchestratorBridge {
     let payload: Record<string, unknown> = { transcript };
     try {
       const reply = await this.llm.sendPrompt(prompt, token, preferredModel);
-      const parsed = JSON.parse(extractJsonBlock(reply.text)) as {
+      const parsed = parseJsonLenient<{
         memories?: unknown[];
         pipelines?: unknown[];
         databases?: Record<string, unknown>;
         contracts?: unknown[];
-      };
+      }>(reply.text);
       payload = {
         transcript,
         memories: Array.isArray(parsed.memories) ? parsed.memories : [],
@@ -445,7 +772,7 @@ export class OrchestratorBridge {
     await this.requestJson("/api/diagnostics/vscode", {
       method: "POST",
       body: JSON.stringify({
-        extension_version: "0.2.0",
+        extension_version: this.extensionVersion,
         copilot_model: modelInfo.modelLabel,
         model_source: modelInfo.modelSource,
         available_models: modelInfo.availableModels,
@@ -461,7 +788,11 @@ export class OrchestratorBridge {
   async planRun(
     goal: string,
     token: vscode.CancellationToken,
-    preferredModel?: vscode.LanguageModelChat
+    preferredModel?: vscode.LanguageModelChat,
+    extraContext?: string,
+    imageParts?: vscode.LanguageModelDataPart[],
+    initialStatus: "PLANNED" | "RUNNING" = "PLANNED",
+    onWait?: (message: string) => void
   ): Promise<BackendDagRun> {
     const manifest = await this.requestJson<{
       repos?: Record<string, { label?: string; stack?: string }>;
@@ -477,15 +808,25 @@ export class OrchestratorBridge {
       "Return ONLY valid JSON.",
       "",
       `Manifest summary: ${JSON.stringify(manifest).slice(0, 6000)}`,
+      extraContext ? `Attached Chat Context:\n${extraContext.slice(0, 6000)}` : "",
       `Goal: ${goal}`,
-    ].join("\n");
+    ]
+      .filter(Boolean)
+      .join("\n");
 
     let nodes: Array<Record<string, unknown>> = [];
     let edges: Array<Record<string, unknown>> = [];
 
     try {
-      const reply = await this.llm.sendPrompt(prompt, token, preferredModel);
-      const parsed = JSON.parse(extractJsonBlock(reply.text)) as Record<string, unknown>;
+      const reply = await this.llm.sendPrompt(
+        prompt,
+        token,
+        preferredModel,
+        imageParts,
+        "planner",
+        onWait
+      );
+      const parsed = parseJsonLenient<Record<string, unknown>>(reply.text);
       const normalized = normalizePlannedDag(parsed, repoKeys, goal);
       nodes = normalized.nodes;
       edges = normalized.edges;
@@ -504,10 +845,19 @@ export class OrchestratorBridge {
       }
     }
 
-    return this.requestJson<BackendDagRun>("/api/runs", {
+    const created = await this.requestJson<BackendDagRun>("/api/runs", {
       method: "POST",
-      body: JSON.stringify({ goal, nodes, edges }),
+      body: JSON.stringify({ goal, initial_status: initialStatus, nodes, edges }),
     });
+    if (imageParts?.length) {
+      this.attachRunImages(created.id, imageParts);
+    }
+    if (extraContext?.trim()) {
+      await this.steerRun(created.id, "Initial Chat Attachments", [extraContext.slice(0, 1500)], false).catch(
+        () => {}
+      );
+    }
+    return created;
   }
 
   async executeLoop(
@@ -582,16 +932,53 @@ export class OrchestratorBridge {
       const execPrompt = [
         ctx.prompt_context,
         "",
-        "## Output Format",
-        "Return ONLY valid JSON with this structure:",
-        '{"summary": "...", "contractTouched": false, "files": [{"path": "relative/path/in/repo", "content": "full file content"}], "learnedMemories": [{"scope": "repo_or_project", "title": "...", "content": "..."}], "gateFindings": [{"tool": "sonar|fortify|standards", "rule_id": "...", "finding_type": "vulnerability|code-smell|bug", "severity": "MAJOR|CRITICAL|HIGH", "message": "...", "file": "...", "line": 1, "url": "...", "status": "OPEN|FIXED|FALSE_POSITIVE", "rationale": "..."}]}',
-        "If no file edit or memory/gate entry is needed, omit or leave arrays empty.",
+        "## Output Format (Use Exact Block Markers — Do NOT wrap entire response inside a single JSON string)",
+        "Reply using these clean section markers:",
+        "<<<SUMMARY>>>",
+        "One short paragraph describing what was designed, changed, or verified.",
+        "<<<END_SUMMARY>>>",
+        "",
+        "For each file to create or update (0 or more blocks; omit if no file write needed):",
+        '<<<FILE path="relative/path/in/repo">>>',
+        "full unescaped file content here (no JSON string escaping required)",
+        "<<<END_FILE>>>",
+        "",
+        "Optional metadata block:",
+        "<<<META_JSON>>>",
+        '{"contractTouched": false, "learnedMemories": [{"scope": "repo_or_project", "title": "...", "content": "..."}], "gateFindings": []}',
+        "<<<END_META_JSON>>>",
       ].join("\n");
 
+      const runImages = runSteeringImages.get(runId);
       let reply;
       try {
-        reply = await this.llm.sendPrompt(execPrompt, token, preferredModel);
+        reply = await this.llm.sendPrompt(
+          execPrompt,
+          token,
+          preferredModel,
+          runImages,
+          "worker",
+          (waitMsg) => stream.progress(waitMsg)
+        );
       } catch (err) {
+        if (err instanceof RateLimitExhaustedError || isRateLimitError(err)) {
+          await this.requestJson(`/api/runs/${runId}/nodes/${node.id}/status`, {
+            method: "POST",
+            body: JSON.stringify({
+              status: "PENDING",
+              log: "429 / concurrent limit — returning run to PLANNED + FIFO queue",
+            }),
+          }).catch(() => {});
+          const held = await this.holdRunAsPlanned(
+            runId,
+            "Held as PLANNED after 429 rate-limit / concurrent limit backoff"
+          );
+          await this.enqueueTask(held.goal, "chat", runId).catch(() => {});
+          stream.markdown(
+            `\n⏳ **429 / eşzamanlı limit** 10s beklemelere rağmen devam etti. Run \`${runId}\` hata yerine **PLANNED** durumuna alınıp **FIFO kuyruğuna** eklendi.\n`
+          );
+          return held;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         await this.requestJson(`/api/runs/${runId}/nodes/${node.id}/status`, {
           method: "POST",
@@ -607,7 +994,7 @@ export class OrchestratorBridge {
       let gateFindings: ReportedGateFinding[] = [];
 
       try {
-        const parsed = JSON.parse(extractJsonBlock(reply.text)) as NodeExecutionOutput;
+        const parsed = parseNodeExecutionOutput(reply.text);
         if (parsed.summary) summary = parsed.summary;
         contractTouched = Boolean(parsed.contractTouched);
         learnedMemories = Array.isArray(parsed.learnedMemories) ? parsed.learnedMemories : [];

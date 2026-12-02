@@ -968,3 +968,143 @@ def test_dependency_discovery_crud_and_history_absorb(
         assert imp.status_code == 200
         assert imp.json()["dependencies_added"] == 1
         assert imp.json()["contracts_added"] == 1
+
+
+def test_verifier_handles_utf8_and_oserror_without_500(
+    tmp_settings: HarnessSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    from harness.verifier import Verifier
+
+    manifest = load_manifest(tmp_settings.manifest_path)
+    verifier = Verifier(manifest=manifest, workspace_root=tmp_settings.workspace_root)
+    verifier.resolve_repo_dir("ui").mkdir(parents=True, exist_ok=True)
+
+    # First check UTF-8/decode safety + non-500 on OSError.
+    def fake_run(*_args, **kwargs):
+        assert kwargs.get("encoding") == "utf-8"
+        assert kwargs.get("errors") == "replace"
+        raise OSError("Simulated Windows spawn error")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    results = verifier.run_commands("ui", commands=["ng build"])
+    assert len(results) == 1
+    assert results[0].passed is False
+    assert "Simulated Windows spawn error" in results[0].stderr
+
+
+def test_run_steering_injects_context_and_requeues_failed_node(
+    tmp_settings: HarnessSettings,
+) -> None:
+    app = create_app(settings=tmp_settings)
+    with TestClient(app) as client:
+        run_resp = client.post(
+            "/api/runs",
+            json={
+                "goal": "Build response graph",
+                "nodes": [{"id": "n1", "title": "Architect step", "repo": "project"}],
+            },
+        )
+        run_id = run_resp.json()["id"]
+
+        # Fail n1.
+        client.post(
+            f"/api/runs/{run_id}/nodes/n1/status",
+            json={"status": "FAILED", "error": "Invalid JSON output"},
+        )
+        failed_run = client.get(f"/api/runs/{run_id}").json()
+        assert failed_run["status"] == "FAILED"
+
+        # Live steer with attachment labels re-queues n1 and injects steering into context.
+        steered = client.post(
+            f"/api/runs/{run_id}/steer",
+            json={
+                "prompt": "Use the attached LP RPG Analyzer page",
+                "attachments": ["Browser Screenshot"],
+                "retry_failed": True,
+            },
+        )
+        assert steered.status_code == 200
+        body = steered.json()
+        assert body["target_node_id"] == "n1"
+        assert body["run"]["status"] == "RUNNING"
+        assert body["run"]["nodes"][0]["status"] == "PENDING"
+
+        ctx = client.post(f"/api/runs/{run_id}/context/n1", json={}).json()
+        assert "Live User Steering" in ctx["prompt_context"]
+        assert "Use the attached LP RPG Analyzer page" in ctx["prompt_context"]
+        assert "Browser Screenshot" in ctx["prompt_context"]
+
+
+def test_task_queue_claim_complete_and_delete(tmp_settings: HarnessSettings) -> None:
+    app = create_app(settings=tmp_settings)
+    with TestClient(app) as client:
+        t1 = client.post("/api/tasks/queue", json={"goal": "Task 1", "source": "chat"}).json()
+        t2 = client.post("/api/tasks/queue", json={"goal": "Task 2", "source": "ui"}).json()
+        assert t1["status"] == "QUEUED"
+
+        claimed = client.post(
+            f"/api/tasks/queue/{t1['id']}/claim",
+            json={"status": "RUNNING", "run_id": "run-abc"},
+        )
+        assert claimed.status_code == 200
+        assert claimed.json()["status"] == "RUNNING"
+        assert claimed.json()["run_id"] == "run-abc"
+
+        done = client.post(
+            f"/api/tasks/queue/{t1['id']}/complete",
+            json={"status": "DONE", "run_id": "run-abc"},
+        )
+        assert done.status_code == 200
+        assert done.json()["status"] == "DONE"
+
+        deleted = client.delete(f"/api/tasks/queue/{t2['id']}")
+        assert deleted.status_code == 200
+        queue = client.get("/api/tasks/queue").json()
+        assert len(queue) == 1
+        assert queue[0]["id"] == t1["id"]
+
+
+def test_planned_run_lifecycle_start_hold_and_handoff(
+    tmp_settings: HarnessSettings,
+) -> None:
+    app = create_app(settings=tmp_settings)
+    with TestClient(app) as client:
+        planned = client.post(
+            "/api/runs",
+            json={
+                "goal": "Add DB2 query inspector",
+                "initial_status": "PLANNED",
+                "nodes": [
+                    {"id": "n1", "title": "Inspect schema", "repo": "core"},
+                    {"id": "n2", "title": "Expose endpoint", "repo": "bff", "depends_on": ["n1"]},
+                ],
+            },
+        ).json()
+        run_id = planned["id"]
+        assert planned["status"] == "PLANNED"
+        assert planned["paused"] is True
+
+        # While PLANNED, /next must return None so execution waits.
+        nxt = client.get(f"/api/runs/{run_id}/next").json()
+        assert nxt["node"] is None
+
+        # Handoff prompt exposes full goal & steps for Copilot Agent.
+        handoff = client.get(f"/api/runs/{run_id}/handoff")
+        assert handoff.status_code == 200
+        assert "Add DB2 query inspector" in handoff.json()["prompt"]
+        assert "Inspect schema" in handoff.json()["prompt"]
+
+        # Starting transitions PLANNED -> RUNNING and unlocks n1.
+        started = client.post(f"/api/runs/{run_id}/start").json()
+        assert started["status"] == "RUNNING"
+        assert client.get(f"/api/runs/{run_id}/next").json()["node"]["id"] == "n1"
+
+        # Holding back on 429 returns to PLANNED without FAILING.
+        held = client.post(
+            f"/api/runs/{run_id}/plan_hold",
+            json={"reason": "429 backoff parked"},
+        ).json()
+        assert held["status"] == "PLANNED"
+        assert held["paused"] is True
+        assert any("429 backoff parked" in w for w in held["warnings"])

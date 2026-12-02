@@ -41,8 +41,10 @@ from .models import (
     OverrideRequest,
     PaginatedExecutionsResponse,
     PipelineDefinition,
+    SteerRunRequest,
     TaskQueueItem,
     TaskQueueRequest,
+    TaskQueueUpdateRequest,
     UpdateProjectProfileRequest,
     UpdateRepoSettingsRequest,
     UpsertDependencyRequest,
@@ -503,11 +505,94 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         await emit_run(run)
         return run
 
+    @app.post("/api/runs/{run_id}/start", response_model=DagRun)
+    async def start_planned_run(run_id: str) -> DagRun:
+        try:
+            run = engine.start_run(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        await emit_run(run)
+        return run
+
+    @app.post("/api/runs/{run_id}/plan_hold", response_model=DagRun)
+    async def hold_planned_run(
+        run_id: str, body: dict[str, Any] | None = None
+    ) -> DagRun:
+        reason = str((body or {}).get("reason") or "")
+        try:
+            run = engine.hold_as_planned(run_id, reason=reason)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        await emit_run(run)
+        return run
+
+    @app.get("/api/runs/{run_id}/handoff")
+    def get_run_handoff(run_id: str) -> dict[str, Any]:
+        try:
+            run = engine.get_run(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        proj = manifest.project
+        step_lines = [
+            f"{idx + 1}. [{n.repo}] {n.id}: {n.title}"
+            + (f" (depends on: {', '.join(n.depends_on)})" if n.depends_on else "")
+            + (f"\n   Details: {n.description}" if n.description else "")
+            for idx, n in enumerate(run.nodes)
+        ]
+        contract_lines = [
+            f"- {c.source} -> {c.to}: {c.description}" for c in manifest.contracts
+        ]
+        proj_memories = memory_store.list(scope="project")[:6]
+        repo_memories = []
+        for rk in {n.repo for n in run.nodes if n.repo in manifest.repos}:
+            repo_memories.extend(memory_store.list(scope=rk)[:4])
+        mem_lines = [f"- [{m.scope}] {m.title}: {m.content[:260]}" for m in [*proj_memories, *repo_memories]]
+
+        parts = [
+            f"# Harness Handoff Task (Run {run.id})",
+            f"Project: {proj.name} ({proj.projectType})",
+            f"Business Context: {proj.businessDescription}" if proj.businessDescription else "",
+            f"Goal: {run.goal}",
+            "## Planned Steps\n" + ("\n".join(step_lines) if step_lines else "- Execute goal"),
+            "## Live Steering & Attachments\n" + "\n".join(f"- {s}" for s in run.steering_notes)
+            if run.steering_notes
+            else "",
+            "## Contracts\n" + "\n".join(contract_lines) if contract_lines else "",
+            "## Key Project & Repo Memory\n" + "\n".join(mem_lines) if mem_lines else "",
+            "Please execute these steps using your repo tools, verify builds/tests, and summarize any contract updates.",
+        ]
+        return {
+            "run_id": run.id,
+            "goal": run.goal,
+            "status": run.status,
+            "prompt": "\n\n".join(p for p in parts if p),
+        }
+
+    @app.post("/api/runs/{run_id}/steer")
+    async def steer_run(run_id: str, body: SteerRunRequest) -> dict[str, Any]:
+        try:
+            run, target_node_id = engine.steer_run(
+                run_id=run_id,
+                prompt=body.prompt,
+                node_id=body.node_id,
+                attachments=body.attachments,
+                retry_failed=body.retry_failed,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        await emit_run(run)
+        return {
+            "run": run.model_dump(mode="json"),
+            "target_node_id": target_node_id,
+        }
+
     @app.post("/api/runs/{run_id}/context/{node_id}", response_model=ContextBuildResponse)
     def build_context(
         run_id: str, node_id: str, body: ContextBuildRequest | None = None
     ) -> ContextBuildResponse:
         try:
+            run = engine.get_run(run_id)
             node = engine.get_node(run_id, node_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -517,6 +602,7 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
             file_snippets=req.file_snippets,
             extra_notes=req.extra_notes,
             soft_cap_tokens=req.soft_cap_tokens,
+            steering_notes=run.steering_notes,
         )
 
     @app.post("/api/browser/inspect")
@@ -602,10 +688,52 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
 
     @app.post("/api/tasks/queue", response_model=TaskQueueItem)
     async def enqueue_task(req: TaskQueueRequest) -> TaskQueueItem:
-        item = TaskQueueItem(goal=req.goal, source=req.source)
+        item = TaskQueueItem(goal=req.goal, source=req.source, run_id=req.run_id)
         task_queue.append(item)
         await ws_manager.broadcast("TASK_REQUESTED", item.model_dump(mode="json"))
+        await ws_manager.broadcast("QUEUE_UPDATE", [t.model_dump(mode="json") for t in task_queue])
         return item
+
+    @app.post("/api/tasks/queue/{task_id}/claim", response_model=TaskQueueItem)
+    async def claim_task(
+        task_id: str, body: TaskQueueUpdateRequest | None = None
+    ) -> TaskQueueItem:
+        for item in task_queue:
+            if item.id == task_id:
+                item.status = body.status if body else "RUNNING"
+                if body and body.run_id:
+                    item.run_id = body.run_id
+                await ws_manager.broadcast(
+                    "QUEUE_UPDATE", [t.model_dump(mode="json") for t in task_queue]
+                )
+                return item
+        raise HTTPException(status_code=404, detail="Queued task not found")
+
+    @app.post("/api/tasks/queue/{task_id}/complete", response_model=TaskQueueItem)
+    async def complete_task(
+        task_id: str, body: TaskQueueUpdateRequest
+    ) -> TaskQueueItem:
+        for item in task_queue:
+            if item.id == task_id:
+                item.status = body.status
+                if body.run_id:
+                    item.run_id = body.run_id
+                await ws_manager.broadcast(
+                    "QUEUE_UPDATE", [t.model_dump(mode="json") for t in task_queue]
+                )
+                return item
+        raise HTTPException(status_code=404, detail="Queued task not found")
+
+    @app.delete("/api/tasks/queue/{task_id}")
+    async def delete_queued_task(task_id: str) -> dict[str, bool]:
+        for idx, item in enumerate(task_queue):
+            if item.id == task_id:
+                task_queue.pop(idx)
+                await ws_manager.broadcast(
+                    "QUEUE_UPDATE", [t.model_dump(mode="json") for t in task_queue]
+                )
+                return {"deleted": True}
+        raise HTTPException(status_code=404, detail="Queued task not found")
 
     @app.post("/api/history/import", response_model=HistoryImportResponse)
     async def import_chat_history(req: HistoryImportRequest) -> HistoryImportResponse:

@@ -94,6 +94,7 @@ class HierarchicalContextBuilder:
         file_snippets: dict[str, str] | None = None,
         extra_notes: str = "",
         soft_cap_tokens: int | None = None,
+        steering_notes: list[str] | None = None,
     ) -> ContextBuildResponse:
         cap = soft_cap_tokens or self.manifest.project.llmLimits.inputSoftCap
         scope = self._target_scope(node.repo)
@@ -143,6 +144,15 @@ class HierarchicalContextBuilder:
                 ),
             )
         )
+
+        if steering_notes:
+            sections.append(
+                (
+                    "steering",
+                    "## Live User Steering & Attachments\n"
+                    + "\n".join(f"- {note}" for note in steering_notes[-10:]),
+                )
+            )
 
         if repo_cfg is not None:
             libs = repo_cfg.companyLibraries

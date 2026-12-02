@@ -99,6 +99,8 @@ class Verifier:
                     cwd=str(cwd),
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=timeout_seconds,
                 )
                 duration_ms = int((time.monotonic() - started) * 1000)
@@ -107,8 +109,8 @@ class Verifier:
                         command=cmd,
                         cwd=str(cwd),
                         exit_code=proc.returncode,
-                        stdout=proc.stdout[-8000:],
-                        stderr=proc.stderr[-8000:],
+                        stdout=(proc.stdout or "")[-8000:],
+                        stderr=(proc.stderr or "")[-8000:],
                         duration_ms=duration_ms,
                         passed=proc.returncode == 0,
                     )
@@ -124,6 +126,20 @@ class Verifier:
                         exit_code=124,
                         stdout=(exc.stdout or "")[-4000:] if isinstance(exc.stdout, str) else "",
                         stderr=f"Command timed out after {timeout_seconds}s",
+                        duration_ms=duration_ms,
+                        passed=False,
+                    )
+                )
+                break
+            except Exception as exc:
+                duration_ms = int((time.monotonic() - started) * 1000)
+                results.append(
+                    VerificationResult(
+                        command=cmd,
+                        cwd=str(cwd),
+                        exit_code=1,
+                        stdout="",
+                        stderr=f"Command execution error: {exc}",
                         duration_ms=duration_ms,
                         passed=False,
                     )

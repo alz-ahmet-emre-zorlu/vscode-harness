@@ -1,7 +1,12 @@
 import * as vscode from "vscode";
 import { GraphPanel } from "./graphPanel";
 import { CopilotLlmClient } from "./llmClient";
-import { BackendDagRun, OrchestratorBridge } from "./orchestratorBridge";
+import {
+  BackendDagRun,
+  ChatReferenceBundle,
+  extractChatReferences,
+  OrchestratorBridge,
+} from "./orchestratorBridge";
 
 const activeRuns = new Map<string, { id: string; goal: string }>();
 let lastUiTaskNotificationId: string | null = null;
@@ -12,8 +17,17 @@ function getBackendUrl(): string {
     .get<string>("backendUrl", "http://127.0.0.1:8765");
 }
 
+function getMaxConcurrent(): number {
+  const raw = vscode.workspace
+    .getConfiguration("vscodeHarness")
+    .get<number>("maxConcurrentRequests", 1);
+  return Math.min(2, Math.max(1, raw));
+}
+
 export function activate(context: vscode.ExtensionContext): void {
-  const llm = new CopilotLlmClient();
+  const extVersion = String(context.extension.packageJSON?.version ?? "0.3.1");
+  const llm = new CopilotLlmClient(context.globalState);
+  const makeBridge = () => new OrchestratorBridge(getBackendUrl(), llm, extVersion);
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
@@ -53,7 +67,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showInformationMessage("No active Harness run to pause.");
         return;
       }
-      const bridge = new OrchestratorBridge(getBackendUrl(), llm);
+      const bridge = makeBridge();
       let targetId: string | undefined;
       if (activeRuns.size === 1) {
         targetId = activeRuns.keys().next().value;
@@ -75,7 +89,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.commands.registerCommand("vscode-harness.syncDiagnostics", async () => {
-      const bridge = new OrchestratorBridge(getBackendUrl(), llm);
+      const bridge = makeBridge();
       await bridge.pushDiagnosticsHeartbeat();
       vscode.window.showInformationMessage("Harness diagnostics refreshed to backend.");
     })
@@ -105,7 +119,7 @@ export function activate(context: vscode.ExtensionContext): void {
       await vscode.workspace
         .getConfiguration("vscodeHarness")
         .update("pinnedModelId", picked.modelId, vscode.ConfigurationTarget.Global);
-      const bridge = new OrchestratorBridge(getBackendUrl(), llm);
+      const bridge = makeBridge();
       await bridge.pushDiagnosticsHeartbeat().catch(() => {});
       vscode.window.showInformationMessage(
         picked.modelId
@@ -113,6 +127,79 @@ export function activate(context: vscode.ExtensionContext): void {
           : "Harness model set to Auto (Follow Copilot Chat Picker)."
       );
     })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("vscode-harness.selectWorkerModel", async () => {
+      const models = await llm.listAvailableModels();
+      const items: Array<{ label: string; description: string; detail: string; modelId: string }> = [
+        {
+          label: "$(sparkle) Auto (Use Planner / Chat Picker Model)",
+          description: "Clears workerModelId",
+          detail: "Uses the same model as planning unless pinnedModelId is set.",
+          modelId: "",
+        },
+        ...models.map((m) => ({
+          label: m.name || m.id,
+          description: `${m.vendor} · ${m.family || m.id}`,
+          detail: `Use as worker model for execution & queued tasks: ${m.id}`,
+          modelId: m.id,
+        })),
+      ];
+      const picked = await vscode.window.showQuickPick(items, {
+        placeHolder: "Select Worker Model for Execution / Queued Work (e.g. gpt-6 luna)",
+      });
+      if (!picked) return;
+      await vscode.workspace
+        .getConfiguration("vscodeHarness")
+        .update("workerModelId", picked.modelId, vscode.ConfigurationTarget.Global);
+      vscode.window.showInformationMessage(
+        picked.modelId
+          ? `Harness worker model: ${picked.label}`
+          : "Harness worker model reset to Auto."
+      );
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      "vscode-harness.handoffRunToAgent",
+      async (runId?: string) => {
+        const bridge = makeBridge();
+        let targetId = runId;
+        if (!targetId) {
+          const runs = await bridge.requestJson<BackendDagRun[]>("/api/runs");
+          targetId = runs.find((r) => r.status === "PLANNED" || r.status === "PAUSED")?.id ?? runs[0]?.id;
+        }
+        if (!targetId) {
+          vscode.window.showWarningMessage("No Harness run found to hand off.");
+          return;
+        }
+        const handoff = await bridge.getHandoffPrompt(targetId);
+        await vscode.commands.executeCommand("workbench.action.chat.open", {
+          query: handoff.prompt,
+          isPartialQuery: false,
+        });
+        vscode.window.showInformationMessage(
+          `Opened Copilot Chat with Handoff prompt for run ${targetId}. Select Agent / gpt-6 luna (Medium) and press Send.`
+        );
+      }
+    )
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      "vscode-harness.queuePlannedRun",
+      async (runId?: string, goal?: string) => {
+        const bridge = makeBridge();
+        if (!runId || !goal) {
+          vscode.window.showWarningMessage("Missing runId or goal for FIFO queue.");
+          return;
+        }
+        await bridge.enqueueTask(goal, "chat", runId);
+        vscode.window.showInformationMessage(`Queued PLANNED run ${runId} in FIFO queue.`);
+      }
+    )
   );
 
   const sendHeartbeat = () => {
@@ -126,7 +213,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // Listen for tasks queued from the Graph UI and prompt user in VS Code to launch via @harness.
   const pollHandle = setInterval(async () => {
     try {
-      const bridge = new OrchestratorBridge(getBackendUrl(), llm);
+      const bridge = makeBridge();
       const queue = await bridge.requestJson<
         Array<{ id: string; goal: string; status: string }>
       >("/api/tasks/queue");
@@ -152,15 +239,179 @@ export function activate(context: vscode.ExtensionContext): void {
   const participant = vscode.chat.createChatParticipant(
     "vscode-harness.participant",
     async (request, chatContext, stream, token) => {
-      const bridge = new OrchestratorBridge(getBackendUrl(), llm);
-      const command = request.command ?? "run";
+      const bridge = makeBridge();
+      const command = request.command;
       const prompt = request.prompt.trim();
 
-      if (request.model && llm.recordChatModel(request.model)) {
-        bridge.pushDiagnosticsHeartbeat().catch(() => {});
+      if (request.model) {
+        const changed = llm.recordChatModel(request.model);
+        if (changed) {
+          bridge.pushDiagnosticsHeartbeat().catch(() => {});
+        }
+        stream.markdown(
+          `> _Model: **${request.model.name || request.model.id}** (\`${request.model.vendor}/${request.model.id}\`)_\n\n`
+        );
       }
 
+      const refs: ChatReferenceBundle = await extractChatReferences(request.references);
+
+      const showPlannedOptions = (run: BackendDagRun, reason: string) => {
+        const stepsList = run.nodes
+          .map((n, i) => `${i + 1}. \`${n.repo}\` — **${n.title}** (\`${n.id}\`)`)
+          .join("\n");
+        stream.markdown(
+          `📋 Plan hazır (\`${run.id}\` · **${run.status}**) — ${reason}\n\n${stepsList}\n\n` +
+            "Aşağıdan başka bir **Copilot Agent**'a (ör. `gpt-6 luna`) handoff yapabilir veya **Harness FIFO Kuyruğu**na alabilirsiniz:\n"
+        );
+        stream.button({
+          command: "vscode-harness.handoffRunToAgent",
+          title: "🤝 Copilot Agent'a Handoff Yap",
+          arguments: [run.id],
+        });
+        stream.button({
+          command: "vscode-harness.queuePlannedRun",
+          title: "📥 Harness FIFO Kuyruğuna At",
+          arguments: [run.id, run.goal],
+        });
+      };
+
+      const executeAndDrainQueue = async (
+        runGoal: string,
+        runRefs: ChatReferenceBundle,
+        existingPlannedRun?: BackendDagRun
+      ): Promise<void> => {
+        const planned =
+          existingPlannedRun ??
+          (await bridge.planRun(
+            runGoal,
+            token,
+            request.model,
+            runRefs.textNotes,
+            runRefs.imageParts,
+            "PLANNED",
+            (waitMsg) => stream.progress(waitMsg)
+          ));
+        const run = await bridge.startRun(planned.id);
+        activeRuns.set(run.id, { id: run.id, goal: run.goal });
+        stream.markdown(
+          `Started DAG run \`${run.id}\` (**PLANNED → RUNNING**, ${run.nodes.length} nodes` +
+            (runRefs.imageParts.length > 0 ? `, **${runRefs.imageParts.length}** image attached` : "") +
+            ").\n\n"
+        );
+        try {
+          await bridge.executeLoop(run.id, stream, token, request.model);
+        } finally {
+          activeRuns.delete(run.id);
+        }
+
+        // Automatically drain queued FIFO tasks while within concurrency limit and not cancelled.
+        while (!token.isCancellationRequested && activeRuns.size < getMaxConcurrent()) {
+          const queue = await bridge.listQueue().catch(() => []);
+          const nextQueued = queue.find((t) => t.status === "QUEUED");
+          if (!nextQueued) break;
+
+          await bridge.claimTask(nextQueued.id, nextQueued.run_id ?? undefined);
+          stream.markdown(
+            `\n---\n**Queue FIFO:** Sıradaki görev başlatılıyor (\`${nextQueued.id}\`): ${nextQueued.goal}\n`
+          );
+          let queuedRunId = nextQueued.run_id ?? undefined;
+          try {
+            const qRun = queuedRunId
+              ? await bridge.startRun(queuedRunId)
+              : await bridge.startRun(
+                  (
+                    await bridge.planRun(
+                      nextQueued.goal,
+                      token,
+                      request.model,
+                      undefined,
+                      undefined,
+                      "PLANNED",
+                      (w) => stream.progress(w)
+                    )
+                  ).id
+                );
+            queuedRunId = qRun.id;
+            activeRuns.set(qRun.id, { id: qRun.id, goal: qRun.goal });
+            await bridge.claimTask(nextQueued.id, qRun.id);
+            const finished = await bridge.executeLoop(qRun.id, stream, token, request.model);
+            if (finished.status === "PLANNED") {
+              // Held back to PLANNED/queue on 429 — stop draining this turn.
+              break;
+            }
+            await bridge.completeTask(
+              nextQueued.id,
+              finished.status === "COMPLETED" ? "DONE" : "FAILED",
+              qRun.id
+            );
+          } catch {
+            await bridge.completeTask(nextQueued.id, "FAILED", queuedRunId);
+          } finally {
+            if (queuedRunId) {
+              activeRuns.delete(queuedRunId);
+            }
+          }
+        }
+      };
+
       try {
+        if (command === "queue") {
+          if (!prompt) {
+            const items = await bridge.listQueue();
+            if (items.length === 0) {
+              stream.markdown("Görev kuyruğu boş. Eklemek için: `@harness /queue <görev>`");
+            } else {
+              stream.markdown(
+                items
+                  .map((q) => `- \`${q.id}\` [**${q.status}**]: ${q.goal}`)
+                  .join("\n")
+              );
+            }
+            return;
+          }
+          const created = await bridge.enqueueTask(prompt, "chat");
+          stream.markdown(
+            `Görev kuyruğa eklendi (\`${created.id}\`): **${created.goal}**. Aktif koşu bitince otomatik sıradan çalıştırılacak.`
+          );
+          return;
+        }
+
+        const shouldAutoSteer = !command && activeRuns.size > 0;
+        if (command === "steer" || shouldAutoSteer) {
+          let targetRunId = activeRuns.keys().next().value as string | undefined;
+          if (!targetRunId) {
+            const recent = await bridge.requestJson<BackendDagRun[]>("/api/runs");
+            const candidate =
+              recent.find((r) => r.status === "RUNNING" || r.status === "FAILED" || r.status === "PAUSED") ??
+              recent[0];
+            targetRunId = candidate?.id;
+          }
+          if (!targetRunId) {
+            stream.markdown("Yönlendirilecek aktif veya geçmiş bir koşu bulunamadı.");
+            return;
+          }
+          const guidance = [prompt, refs.textNotes].filter(Boolean).join("\n\n") || "Apply attached context";
+          if (refs.imageParts.length > 0) {
+            bridge.attachRunImages(targetRunId, refs.imageParts);
+          }
+          const steered = await bridge.steerRun(targetRunId, guidance, refs.labels, true);
+          const alreadyLooping = activeRuns.has(targetRunId);
+          stream.markdown(
+            `Canlı yönlendirme (\`${targetRunId}\`${steered.target_node_id ? ` · node \`${steered.target_node_id}\`` : ""}) eklendi` +
+              (refs.imageParts.length > 0 ? ` (**${refs.imageParts.length}** görsel ekli)` : "") +
+              ".\n"
+          );
+          if (!alreadyLooping && steered.run.status === "RUNNING") {
+            GraphPanel.createOrShow(context.extensionUri, getBackendUrl());
+            activeRuns.set(targetRunId, { id: targetRunId, goal: steered.run.goal });
+            try {
+              await bridge.executeLoop(targetRunId, stream, token, request.model);
+            } finally {
+              activeRuns.delete(targetRunId);
+            }
+          }
+          return;
+        }
         if (command === "absorb") {
           const mode = prompt.toLowerCase();
           if (["project", "repos", "agents", "bootstrap"].includes(mode)) {
@@ -421,25 +672,43 @@ export function activate(context: vscode.ExtensionContext): void {
           return;
         }
 
-        if (!prompt) {
+        if (!prompt && refs.labels.length === 0) {
           stream.markdown(
             "Provide a goal, e.g. `@harness /run Improve Angular dependency graph and verify in browser`."
           );
           return;
         }
 
+        const effectiveGoal = prompt || `Analyze & apply attached references (${refs.labels.join(", ")})`;
         GraphPanel.createOrShow(context.extensionUri, getBackendUrl());
-        stream.progress("Planning multi-repo DAG via Copilot LM...");
-        const run = await bridge.planRun(prompt, token, request.model);
-        activeRuns.set(run.id, { id: run.id, goal: run.goal });
-        stream.markdown(
-          `Created DAG run \`${run.id}\` with **${run.nodes.length}** nodes. Starting autonomous loop...\n\n`
+        stream.progress("Converting goal to PLANNED DAG via Copilot LM...");
+        const plannedRun = await bridge.planRun(
+          effectiveGoal,
+          token,
+          request.model,
+          refs.textNotes,
+          refs.imageParts,
+          "PLANNED",
+          (waitMsg) => stream.progress(waitMsg)
         );
-        try {
-          await bridge.executeLoop(run.id, stream, token, request.model);
-        } finally {
-          activeRuns.delete(run.id);
+
+        if (command === "plan") {
+          showPlannedOptions(
+            plannedRun,
+            "Sadece planlandı (`/plan`), yürütme başlatılmadı."
+          );
+          return;
         }
+
+        if (activeRuns.size >= getMaxConcurrent()) {
+          showPlannedOptions(
+            plannedRun,
+            `Eşzamanlı limit dolu (**${activeRuns.size}/${getMaxConcurrent()}** aktif koşu devam ediyor).`
+          );
+          return;
+        }
+
+        await executeAndDrainQueue(effectiveGoal, refs, plannedRun);
       } catch (err) {
         stream.markdown(
           `Harness error: ${err instanceof Error ? err.message : String(err)}`

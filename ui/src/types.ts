@@ -91,7 +91,8 @@ export interface DagRun {
   pipeline_name?: string;
   allowed_repos?: string[];
   warnings?: string[];
-  status: "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED";
+  steering_notes?: string[];
+  status: "PLANNED" | "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED";
   paused: boolean;
   nodes: DagNode[];
   edges: DagEdge[];
@@ -107,6 +108,15 @@ export interface MemoryEntry {
   tags: string[];
   source: "manual" | "auto";
   synced_to_neo4j: boolean;
+  created_at: string;
+}
+
+export interface TaskQueueItem {
+  id: string;
+  goal: string;
+  source: "ui" | "chat";
+  status: "QUEUED" | "CLAIMED" | "RUNNING" | "DONE" | "FAILED";
+  run_id?: string | null;
   created_at: string;
 }
 
@@ -134,7 +144,7 @@ export interface ExecutionSummary {
   goal: string;
   pipeline_id?: string | null;
   pipeline_name: string;
-  status: "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED";
+  status: "PLANNED" | "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED";
   paused: boolean;
   nodes_total: number;
   nodes_done: number;

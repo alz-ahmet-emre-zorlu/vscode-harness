@@ -122,6 +122,8 @@ class DagEngine:
             pipeline_name=req.pipeline_name,
             allowed_repos=allowed,
             warnings=warnings,
+            status=req.initial_status,
+            paused=(req.initial_status == "PLANNED"),
             nodes=nodes,
             edges=edges,
         )
@@ -142,6 +144,7 @@ class DagEngine:
         runs = self.list_runs()
         status_norm = (status or "all").strip().lower()
         status_map = {
+            "planned": "PLANNED",
             "passed": "COMPLETED",
             "completed": "COMPLETED",
             "failed": "FAILED",
@@ -537,9 +540,90 @@ class DagEngine:
         self._persist_run(run)
         return run
 
+    def steer_run(
+        self,
+        run_id: str,
+        prompt: str,
+        node_id: str | None = None,
+        attachments: list[str] | None = None,
+        retry_failed: bool = True,
+    ) -> tuple[DagRun, str | None]:
+        """Inject live steering guidance/attachments into a run and optionally re-queue failed nodes."""
+        run = self.get_run(run_id)
+        parts = [prompt.strip()] if prompt.strip() else []
+        if attachments:
+            parts.append(f"Attachments: {', '.join(attachments)}")
+        note = " | ".join(parts) or "User steering update"
+        run.steering_notes.append(f"[{utc_now_iso()}] {note}")
+
+        target = None
+        if node_id:
+            target = self.get_node(run_id, node_id)
+        else:
+            if retry_failed:
+                target = next((n for n in run.nodes if n.status == NodeStatus.FAILED), None)
+            if target is None:
+                target = next(
+                    (
+                        n
+                        for n in run.nodes
+                        if n.status
+                        in (
+                            NodeStatus.RUNNING,
+                            NodeStatus.RETRYING,
+                            NodeStatus.PENDING,
+                            NodeStatus.INVALIDATED,
+                            NodeStatus.PAUSED,
+                        )
+                    ),
+                    None,
+                )
+
+        if target is not None:
+            target.manual_prompt = f"{target.manual_prompt}\n{note}".strip() if target.manual_prompt else note
+            target.logs.append(f"[{utc_now_iso()}] Live steering: {note}")
+            if target.status == NodeStatus.FAILED and retry_failed:
+                target.status = NodeStatus.PENDING
+                target.retries = 0
+                run.paused = False
+                run.status = "RUNNING"
+            elif target.status == NodeStatus.PAUSED and retry_failed:
+                target.status = NodeStatus.PENDING
+                run.paused = False
+                run.status = "RUNNING"
+
+        self._recompute_run_status(run)
+        run.updated_at = utc_now_iso()
+        self._persist_run(run)
+        return run, (target.id if target is not None else None)
+
+    def start_run(self, run_id: str) -> DagRun:
+        """Transition a PLANNED or PAUSED run into RUNNING so execution can begin."""
+        run = self.get_run(run_id)
+        run.paused = False
+        run.status = "RUNNING"
+        self._recompute_run_status(run)
+        run.updated_at = utc_now_iso()
+        self._persist_run(run)
+        return run
+
+    def hold_as_planned(self, run_id: str, reason: str = "") -> DagRun:
+        """Park a run back in PLANNED state (e.g. on 429 rate-limit exhaustion) without marking FAILED."""
+        run = self.get_run(run_id)
+        run.paused = True
+        run.status = "PLANNED"
+        if reason.strip():
+            msg = f"[{utc_now_iso()}] {reason.strip()}"
+            if msg not in run.warnings:
+                run.warnings.append(msg)
+        run.updated_at = utc_now_iso()
+        self._persist_run(run)
+        return run
+
     def _recompute_run_status(self, run: DagRun) -> None:
         if run.paused:
-            run.status = "PAUSED"
+            if run.status != "PLANNED":
+                run.status = "PAUSED"
             return
         if not run.nodes:
             run.status = "COMPLETED"

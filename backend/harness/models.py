@@ -423,7 +423,8 @@ class DagRun(BaseModel):
     pipeline_name: str = ""
     allowed_repos: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
-    status: Literal["RUNNING", "PAUSED", "COMPLETED", "FAILED"] = "RUNNING"
+    steering_notes: list[str] = Field(default_factory=list)
+    status: Literal["PLANNED", "RUNNING", "PAUSED", "COMPLETED", "FAILED"] = "RUNNING"
     paused: bool = False
     nodes: list[DagNode] = Field(default_factory=list)
     edges: list[DagEdge] = Field(default_factory=list)
@@ -431,11 +432,29 @@ class DagRun(BaseModel):
     updated_at: str = Field(default_factory=utc_now_iso)
 
 
+class SteerRunRequest(BaseModel):
+    prompt: str
+    node_id: str | None = None
+    attachments: list[str] = Field(default_factory=list)
+    retry_failed: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_steer(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        out["prompt"] = _as_str(out.get("prompt"), "Apply user steering guidance")
+        out["attachments"] = _as_str_list(out.get("attachments"))
+        return out
+
+
 class CreateRunRequest(BaseModel):
     goal: str
     pipeline_id: str | None = None
     pipeline_name: str = ""
     allowed_repos: list[str] = Field(default_factory=list)
+    initial_status: Literal["PLANNED", "RUNNING"] = "RUNNING"
     nodes: list[DagNode] = Field(default_factory=list)
     edges: list[DagEdge] = Field(default_factory=list)
 
@@ -567,13 +586,20 @@ class TaskQueueItem(BaseModel):
     id: str = Field(default_factory=lambda: uuid4().hex[:10])
     goal: str
     source: Literal["ui", "chat"] = "ui"
-    status: Literal["QUEUED", "CLAIMED"] = "QUEUED"
+    status: Literal["QUEUED", "CLAIMED", "RUNNING", "DONE", "FAILED"] = "QUEUED"
+    run_id: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
 
 
 class TaskQueueRequest(BaseModel):
     goal: str
     source: Literal["ui", "chat"] = "ui"
+    run_id: str | None = None
+
+
+class TaskQueueUpdateRequest(BaseModel):
+    status: Literal["QUEUED", "CLAIMED", "RUNNING", "DONE", "FAILED"] = "RUNNING"
+    run_id: str | None = None
 
 
 class DiscoveredRepo(BaseModel):
@@ -642,7 +668,7 @@ class ExecutionSummary(BaseModel):
     goal: str
     pipeline_id: str | None = None
     pipeline_name: str = ""
-    status: Literal["RUNNING", "PAUSED", "COMPLETED", "FAILED"]
+    status: Literal["PLANNED", "RUNNING", "PAUSED", "COMPLETED", "FAILED"]
     paused: bool
     nodes_total: int
     nodes_done: int

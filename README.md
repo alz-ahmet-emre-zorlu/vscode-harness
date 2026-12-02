@@ -8,11 +8,12 @@
 
 ## Öne Çıkan Özellikler
 
-- **Esnek 1..N Repo Topolojisi & Otomatik Keşif (`@harness /init`):** Sabit `ui/bff/core` zorunluluğu olmadan 1, 2 veya N repoyla çalışır. `AGENTS.md`, `SKILL.md`, `DESIGN.md`, `package.json`, `pom.xml`/`build.gradle`, `pyproject.toml`, `sonar-project.properties`, `application.yml`, `angular.json` ve `.env.example` (yalnızca anahtar isimleri) otomatik okunur.
-- **Akıllı Hafıza Yönetimi (Neo4j 5.26 + Offline JSON Auto-Flush):** Hafıza `project` ve repo anahtarlarına göre izole edilir. Node bitişlerinde ekstra LLM çağrısı olmadan otomatik hafıza çıkarılır; Neo4j kapalıyken `.harness/memory.json`'a yazılan kayıtlar Neo4j açıldığında otomatik senkronize edilir.
+- **Esnek 1..N Repo Topolojisi, Üst Klasör Seçimi & Dış Bağımlılıklar (`@harness /init`):** Sabit `ui/bff/core` zorunluluğu olmadan 1, 2 veya N repoyla çalışır. Aynı üst klasördeki projeler içinden istenen repolar seçilebilir (`@harness /init apply folderA=ui folderB=bff` veya UI **Project** sekmesi). `AGENTS.md`, `SKILL.md`, `DESIGN.md`, `package.json`, `pom.xml`/`build.gradle`, `pyproject.toml`, `sonar-project.properties`, `application.yml`, `angular.json` ve `.env.example` (yalnızca anahtar isimleri) otomatik okunur; `dep scan` / `dep add` ile `db2`, `redis`, `kafka` gibi dış bağımlılıklar Architecture grafına bağlanır.
+- **Hibrit Model Seçimi (`request.model` / `workerModelId`) & Global Copilot Instructions Fallback:** Chat picker'da seçili aktif modeli (custom/enterprise modeller dahil) izler veya `Harness: Select Model` ile sabitlenir; node yürütme ve kuyruk işleri için ayrı işçi modeli (`vscodeHarness.workerModelId`, ör. `gpt-6 luna`) seçilebilir. Proje/repoda `.github/copilot-instructions.md` yoksa kullanıcı düzeyindeki global Copilot talimatları otomatik algılanır.
+- **`PLANNED` Yaşam Döngüsü, Copilot Agent Handoff, Canlı Steering & FIFO Kuyruk:** Yeni görevler önce `PLANNED` DAG olarak oluşturulur; aktif iş yoksa otomatik başlar, çalışan iş varsa **Copilot Agent'a Handoff** (`@harness /plan` veya butonlar) ya da **FIFO Kuyruk** seçilir. Aktif koşuya `@harness /steer` (veya düz mesaj) ile ekran görüntüsü (`LanguageModelDataPart.image`) ve integrated browser bağlamıyla anlık yönlendirme yapılır; `<<<SUMMARY>>>`/`<<<FILE>>>`/`<<<META_JSON>>>` blok protokolü JSON kaçış hatalarını önler ve `429` limitinde hata yerine 10 saniyelik akıllı bekleme sonrası `PLANNED` + kuyruğa alınır.
+- **Akıllı Hafıza Yönetimi (Neo4j 5.26 + Offline JSON Auto-Flush):** Hafıza `project` ve repo anahtarlarına göre izole edilir. `@harness /absorb project` (veya UI **Scan Repos**) tüm repoların `AGENTS.md`/dokümanlarını tek tıkla Neo4j'e yazar; node bitişlerinde otomatik hafıza çıkarılır ve Neo4j kapalıyken `.harness/memory.json`'a yazılan kayıtlar Neo4j açıldığında otomatik senkronize edilir.
 - **Dinamik MCP Keşfi & Güvenlik Kapıları (Sonar / Fortify):** Çalışma anında `vscode.lm.tools` üzerinden aktif MCP'ler bulunur (fallback: `vscode.languages.getDiagnostics()` + CLI). Sonar Major+ / Quality Gate bulguları çözülüp regresyon doğrulaması tekrarlanır; read-only Fortify ve Sonar false-positive'leri gerekçe ve URL ile **False Positives** raporuna kaydedilir. Repo bazlı `enabled` ve `changed_files_only` kapsamı ile büyük legacy yığınlarına takılmaz.
-- **Paralel Çoklu Chat & Repo Kilidi:** Tek VS Code penceresindeki farklı chat sekmeleri (ör. Chat 1 `[group:core+bff]` + Chat 2 `[repo:ui]`) ortak `ConcurrencyGate`'i paylaşır; sert kapsam kilidi, per-repo yazma kilidi ve koşular arası kontrat uyarısı (`Cross-run contract drift`) ile güvenle paralel çalışır.
-- **Git Bağımsız Pipelines, Sayfalı Executions & Tail-First `/absorb`:** Arama/pinleme destekli Pipelines, filtreli/sayfalı Executions (on-demand loglar), canlı Diagnostics ekranı ve eski Copilot sohbetlerinin son kısmını Neo4j hafızası + Pipeline'a çeviren `@harness /absorb` komutu.
+- **Git Bağımsız Pipelines, Sayfalı Executions, Özelleştirilebilir Şablonlar & Okunabilir Architecture:** Arama/pinleme destekli Pipelines, filtreli/sayfalı Executions (on-demand loglar), aramalı/gruplu Diagnostics, config'den düzenlenebilir `taskTemplates`, kontrat odaklı Architecture yerleşimi ve `@harness /absorb` komutu.
 
 Detaylı komut listesi için [COMMANDS.md](./COMMANDS.md), mimari kararlar için [AGENTS.md](./AGENTS.md) dosyalarına bakın.
 
@@ -113,7 +114,7 @@ npm run compile
 ```powershell
 cd C:\Projects\vscode-harness\extension
 npx --yes @vscode/vsce package
-code --install-extension .\vscode-harness-0.2.0.vsix
+code --install-extension .\vscode-harness-0.3.1.vsix --force
 ```
 
 VS Code içinden `Ctrl+Shift+P` → **`Developer: Reload Window`** çalıştırın.
@@ -144,10 +145,13 @@ Repolarınızı (`ui`, `bff`, `core` veya kendi repo adlarınız) tek VS Code pe
 ```
 
 ### Temel Kullanım
-- Repo keşfi: `@harness /init` → `@harness /init apply`
+- Repo keşfi & seçimi: `@harness /init` → `@harness /init apply` (veya tek üst klasörden `@harness /init apply folderA=ui folderB=bff`)
+- Dış bağımlılık keşfi: `@harness /init dep scan` veya `@harness /init dep add db2 | IBM DB2 | as400-mcp | AS400 sorguları`
+- `AGENTS.md` / proje hafızası yükleme: `@harness /absorb project` (veya sohbet özeti/JSON için `@harness /absorb`)
+- Sadece plan üretme (`PLANNED` -> Handoff veya Kuyruk): `@harness /plan [repo:ui] ...`
 - Tek repo / grup / proje görevi: `@harness /run [repo:ui] ...` veya `@harness /run [group:core+bff] ...`
-- Eski sohbetten hafıza + pipeline çıkarımı: `@harness /absorb`
-- Canlı UI & Diagnostics: `Ctrl+Shift+P` → **`Harness: Open Live Execution Graph`** veya tarayıcıda **`http://127.0.0.1:8765`**
+- Canlı yönlendirme (ekran görüntüsü / browser ile) & kuyruk: `@harness /steer ...` · `@harness /queue ...`
+- Canlı UI & Diagnostics: `Ctrl+Shift+P` → **`Harness: Open Live Execution Graph`** / **`Harness: Select Model`** / **`Harness: Select Worker Model`** veya **`http://127.0.0.1:8765`**
 - Tüm komutlar ve görev şablonları: [COMMANDS.md](./COMMANDS.md)
 
 ---

@@ -2,7 +2,7 @@
   "name": "vscode-harness",
   "displayName": "VS Code Autonomous Harness",
   "description": "Autonomous multi-repo DAG orchestrator with Copilot LM bridge, dynamic MCP/security gates, scoped memory, and live React Flow execution graph.",
-  "version": "0.2.0",
+  "version": "0.3.1",
   "publisher": "ahmet-emre-zorlu",
   "author": {
     "name": "Ahmet Emre Zorlu"
@@ -39,6 +39,18 @@
       {
         "command": "vscode-harness.selectModel",
         "title": "Harness: Select Model"
+      },
+      {
+        "command": "vscode-harness.selectWorkerModel",
+        "title": "Harness: Select Worker Model (e.g. gpt-6 luna)"
+      },
+      {
+        "command": "vscode-harness.handoffRunToAgent",
+        "title": "Harness: Handoff Planned Run to Copilot Agent"
+      },
+      {
+        "command": "vscode-harness.queuePlannedRun",
+        "title": "Harness: Queue Planned Run in FIFO"
       }
     ],
     "chatParticipants": [
@@ -58,8 +70,20 @@
             "description": "Analyze previous Copilot Chat history in this thread, save memories to Neo4j, and create Pipelines"
           },
           {
+            "name": "plan",
+            "description": "Convert a goal into a PLANNED DAG without starting execution immediately"
+          },
+          {
             "name": "run",
-            "description": "Plan a DAG and run autonomously until build, tests, and Sonar/Fortify gates pass"
+            "description": "Plan a DAG (PLANNED first), start if idle, or choose Copilot Agent Handoff vs FIFO Queue if busy"
+          },
+          {
+            "name": "steer",
+            "description": "Steer the active or failed Harness run with live guidance, screenshots, or browser context"
+          },
+          {
+            "name": "queue",
+            "description": "Add a task to the FIFO Harness queue to run automatically when capacity is free"
           },
           {
             "name": "browser",
@@ -109,6 +133,11 @@
           "type": "string",
           "default": "",
           "description": "Optional exact model ID to pin across all Harness runs. Leave empty to automatically follow the model selected in VS Code Copilot Chat."
+        },
+        "vscodeHarness.workerModelId": {
+          "type": "string",
+          "default": "",
+          "description": "Optional worker model ID/name (e.g. gpt-6 luna) used for node execution and follow-up queued work. Leave empty to use pinnedModelId or the active Chat picker model."
         },
         "vscodeHarness.modelFamily": {
           "type": "string",

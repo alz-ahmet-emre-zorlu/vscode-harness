@@ -23,6 +23,7 @@ import type {
   PaginatedExecutionsResponse,
   PipelineDefinition,
   RepoToolConfig,
+  TaskQueueItem,
 } from "./types";
 
 declare global {
@@ -289,6 +290,7 @@ export function App() {
 
   const [newTaskGoal, setNewTaskGoal] = useState("");
   const [taskNotice, setTaskNotice] = useState("");
+  const [taskQueue, setTaskQueue] = useState<TaskQueueItem[]>([]);
   const [overridePrompt, setOverridePrompt] = useState("");
   const [onDemandLogs, setOnDemandLogs] = useState<string[] | null>(null);
 
@@ -443,10 +445,16 @@ export function App() {
     if (res.ok) setDiagnostics(await res.json());
   }, [apiBase]);
 
+  const fetchTaskQueue = useCallback(async () => {
+    const res = await fetch(`${apiBase}/api/tasks/queue`);
+    if (res.ok) setTaskQueue(await res.json());
+  }, [apiBase]);
+
   useEffect(() => {
     (async () => {
       try {
         await fetchHealth();
+        await fetchTaskQueue();
         const [manifestRes, runsRes] = await Promise.all([
           fetch(`${apiBase}/api/manifest`),
           fetch(`${apiBase}/api/runs`),
@@ -461,7 +469,7 @@ export function App() {
         // Backend may still be booting.
       }
     })();
-  }, [apiBase, fetchHealth]);
+  }, [apiBase, fetchHealth, fetchTaskQueue]);
 
   useEffect(() => {
     if (!manifest) return;
@@ -547,13 +555,17 @@ export function App() {
           setManifest(msg.payload);
         } else if (msg.type === "DIAGNOSTICS_UPDATE") {
           fetchDiagnostics().catch(() => {});
+        } else if (msg.type === "QUEUE_UPDATE" && Array.isArray(msg.payload)) {
+          setTaskQueue(msg.payload);
+        } else if (msg.type === "TASK_REQUESTED") {
+          fetchTaskQueue().catch(() => {});
         }
       } catch {
         // Ignore malformed events.
       }
     };
     return () => ws.close();
-  }, [apiBase, fetchHealth, fetchMemories, memoryScope]);
+  }, [apiBase, fetchHealth, fetchMemories, fetchTaskQueue, memoryScope]);
 
   const { flowNodes, flowEdges } = useMemo(() => {
     if (layer === "architecture" && manifest) {
@@ -587,6 +599,15 @@ export function App() {
     return { flowNodes: nodes, flowEdges: edges };
   }, [activeRun, layer, manifest, selectedNode?.id]);
 
+  async function cancelQueuedTask(taskId: string) {
+    const res = await fetch(`${apiBase}/api/tasks/queue/${encodeURIComponent(taskId)}`, {
+      method: "DELETE",
+    });
+    if (res.ok) {
+      fetchTaskQueue().catch(() => {});
+    }
+  }
+
   async function queueTaskToVsCode() {
     if (!newTaskGoal.trim()) return;
     const res = await fetch(`${apiBase}/api/tasks/queue`, {
@@ -611,11 +632,48 @@ export function App() {
 
   async function togglePause() {
     if (!activeRun) return;
+    if (activeRun.status === "PLANNED") {
+      await startPlannedRun(activeRun.id);
+      return;
+    }
     const action = activeRun.paused ? "resume" : "pause";
     const res = await fetch(`${apiBase}/api/runs/${activeRun.id}/${action}`, { method: "POST" });
     if (res.ok) {
       const updated: DagRun = await res.json();
       setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+    }
+  }
+
+  async function startPlannedRun(runId: string) {
+    const res = await fetch(`${apiBase}/api/runs/${runId}/start`, { method: "POST" });
+    if (res.ok) {
+      const updated: DagRun = await res.json();
+      setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      setTaskNotice(`Started planned run ${runId}`);
+      setTimeout(() => setTaskNotice(""), 3000);
+    }
+  }
+
+  async function copyHandoffPrompt(runId: string) {
+    const res = await fetch(`${apiBase}/api/runs/${runId}/handoff`);
+    if (res.ok) {
+      const data = await res.json();
+      await navigator.clipboard?.writeText(data.prompt ?? "").catch(() => {});
+      setTaskNotice(`Copied Copilot Agent Handoff prompt (${runId})`);
+      setTimeout(() => setTaskNotice(""), 4000);
+    }
+  }
+
+  async function queueExistingPlannedRun(runId: string, goal: string) {
+    const res = await fetch(`${apiBase}/api/tasks/queue`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ goal, source: "ui", run_id: runId }),
+    });
+    if (res.ok) {
+      fetchTaskQueue().catch(() => {});
+      setTaskNotice(`Queued planned run ${runId} in FIFO`);
+      setTimeout(() => setTaskNotice(""), 3000);
     }
   }
 
@@ -1004,6 +1062,12 @@ export function App() {
               Run {activeRun.id}: {activeRun.status}
             </span>
           )}
+          {taskQueue.filter((t) => t.status === "QUEUED" || t.status === "RUNNING").length > 0 && (
+            <span className="pill warn">
+              Queue:{" "}
+              {taskQueue.filter((t) => t.status === "QUEUED").length} waiting
+            </span>
+          )}
         </div>
 
         <div className="topbar-right">
@@ -1054,8 +1118,22 @@ export function App() {
           </button>
           {activeRun && (
             <button onClick={togglePause}>
-              {activeRun.paused ? "Resume" : "Pause"}
+              {activeRun.status === "PLANNED"
+                ? "Start Planned Run"
+                : activeRun.paused
+                  ? "Resume"
+                  : "Pause"}
             </button>
+          )}
+          {activeRun?.status === "PLANNED" && (
+            <>
+              <button onClick={() => copyHandoffPrompt(activeRun.id)}>
+                Copy Agent Handoff
+              </button>
+              <button onClick={() => queueExistingPlannedRun(activeRun.id, activeRun.goal)}>
+                Queue FIFO
+              </button>
+            </>
           )}
           <button
             className={drawerTab === "inspector" ? "active" : ""}
@@ -1110,6 +1188,42 @@ export function App() {
           </div>
         </div>
       </div>
+
+      {taskQueue.some((t) => t.status === "QUEUED" || t.status === "RUNNING") && (
+        <div
+          className="topbar"
+          style={{ background: "#0b1324", borderBottom: "1px solid var(--border)", padding: "5px 14px" }}
+        >
+          <span className="node-sub" style={{ fontWeight: 600 }}>
+            FIFO Task Queue:
+          </span>
+          <div className="row" style={{ flex: 1 }}>
+            {taskQueue
+              .filter((t) => t.status === "QUEUED" || t.status === "RUNNING")
+              .map((t) => (
+                <span key={t.id} className={`pill ${t.status === "RUNNING" ? "ok" : "warn"}`}>
+                  {t.status}: {t.goal.slice(0, 42)}
+                  {t.status === "QUEUED" && (
+                    <button
+                      type="button"
+                      onClick={() => cancelQueuedTask(t.id)}
+                      style={{
+                        marginLeft: 6,
+                        padding: "0 4px",
+                        fontSize: 10,
+                        border: "none",
+                        background: "transparent",
+                      }}
+                      title="Remove from queue"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </span>
+              ))}
+          </div>
+        </div>
+      )}
 
       {runs.some((r) => r.status === "RUNNING") && (
         <div className="taskbar" style={{ paddingTop: 4, paddingBottom: 4 }}>
@@ -1226,6 +1340,7 @@ export function App() {
                     }}
                   >
                     <option value="all">Status: All</option>
+                    <option value="planned">Planned</option>
                     <option value="passed">Passed</option>
                     <option value="failed">Failed</option>
                     <option value="running">Running</option>
@@ -1592,6 +1707,21 @@ export function App() {
                   {activeRun.warnings.map((w, idx) => (
                     <span key={idx} className="pill warn" style={{ borderRadius: 6 }}>
                       {w}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+          {drawerTab === "inspector" &&
+            activeRun?.steering_notes &&
+            activeRun.steering_notes.length > 0 && (
+              <div>
+                <h4 className="section-title">Live Steering &amp; Attachments</h4>
+                <div className="card col">
+                  {activeRun.steering_notes.map((note, idx) => (
+                    <span key={idx} className="node-sub">
+                      {note}
                     </span>
                   ))}
                 </div>

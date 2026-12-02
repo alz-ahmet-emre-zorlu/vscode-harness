@@ -43,6 +43,11 @@ Kurumsal ortamlarda birden fazla repodan (**ör. Angular 22 UI, Java 25 / Spring
    - Proje veya repoda `.github/copilot-instructions.md` yoksa `find_global_copilot_instructions` kullanıcı düzeyindeki global VS Code / `~/.copilot` talimatlarını otomatik bağlama ve Diagnostics'e ekler.
 10. **Özelleştirilebilir Görev Şablonları & Kontrat-Odaklı Architecture:**
    - `manifest.project.taskTemplates` görev çubuğu şablonlarını config üzerinden yönetir; `discover_dependencies_from_repos` (`@harness /init dep scan`) ve `POST /api/manifest/dependencies` dış bağımlılıkları (`db2`, `redis` vb.) okuyup Architecture grafında bağlı oldukları reponun üst/alt eksenine hizalar.
+11. **Canlı Steering, Multimodal Ekler, Blok Çıktı Protokolü & FIFO Kuyruk:**
+   - Chat ekleri (`request.references` — dosya, URL/integrated browser bağlamı ve `LanguageModelDataPart.image(...)` ekran görüntüleri) hem ilk planlamaya hem de canlı `@harness /steer` (veya aktif koşu varken düz `@harness <yönlendirme>`) çağrılarına aktarılır.
+   - Node yürütmesi JSON string kaçış kırılganlığını önlemek için `<<<SUMMARY>>>` / `<<<FILE path="...">>>` / `<<<META_JSON>>>` blok protokolünü kullanır ve fallback'te JSON string/fence onarımını uygular.
+   - `maxConcurrentRequests` (`1` veya `2`) dolu olduğunda yeni görevler `POST /api/tasks/queue` ile FIFO kuyruğuna alınır (`@harness /queue` veya otomatik) ve aktif koşu bitince sıradan yürütülür.
+   - Yeni görevler önce `PLANNED` (`initial_status="PLANNED"`) DAG olarak oluşturulur: aktif iş yoksa otomatik başlar (`POST /api/runs/{id}/start`); aktif iş varsa Copilot Agent Handoff (`GET /api/runs/{id}/handoff`) veya Harness FIFO Kuyruğu seçeneği sunulur. İşçi yürütme ayrı bir `vscodeHarness.workerModelId` (`gpt-6 luna` vb.) kullanabilir ve `429` limitinde hata yerine 10 saniyelik akıllı bekleme sonrası `PLANNED` + FIFO kuyruğa park edilir.
 
 ---
 
@@ -68,3 +73,4 @@ cd ../extension && npm run compile
 - Dosya yazımlarında `applyWorkspaceFile` içindeki path-traversal korumasını asla gevşetme.
 - `.env` veya gerçek kimlik bilgilerini loglama / repoya ekleme; keşifte yalnızca `.env.example` anahtar adlarını oku.
 - Runtime manifest yazımlarında git takibindeki `architecture.manifest.json` şablonunu kirletme; `cfg.manifest_write_path` (`architecture.manifest.local.json`) üzerinden yaz.
+- Extension kodu (`extension/`) her değiştiğinde `extension/package.json` versiyonunu artır: küçük hata/iyileştirme güncellemelerinde patch (`0.2.1`, `0.3.1`), yeni özellik veya köklü değişikliklerde minor (`0.3.0`) yükselt.

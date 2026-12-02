@@ -51,6 +51,46 @@ export class TokenBudgetGuard {
   }
 }
 
+export class RateLimitExhaustedError extends Error {
+  constructor(message = "RATE_LIMIT_EXHAUSTED: 429 / concurrent limit persisted after retries") {
+    super(message);
+    this.name = "RateLimitExhaustedError";
+  }
+}
+
+export function isRateLimitError(err: unknown): boolean {
+  if (err instanceof RateLimitExhaustedError) return true;
+  const msg = (err instanceof Error ? `${err.name} ${err.message}` : String(err)).toLowerCase();
+  return (
+    msg.includes("429") ||
+    msg.includes("rate limit") ||
+    msg.includes("too many requests") ||
+    msg.includes("concurrent") ||
+    msg.includes("capacity") ||
+    msg.includes("overloaded") ||
+    msg.includes("quota") ||
+    msg.includes("busy")
+  );
+}
+
+function sleepWithCancel(ms: number, token: vscode.CancellationToken): Promise<void> {
+  return new Promise((resolve) => {
+    if (token.isCancellationRequested) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      sub.dispose();
+      resolve();
+    }, ms);
+    const sub = token.onCancellationRequested(() => {
+      clearTimeout(timer);
+      sub.dispose();
+      resolve();
+    });
+  });
+}
+
 export interface LlmReply {
   text: string;
   inputTokens: number;
@@ -70,12 +110,18 @@ export class CopilotLlmClient {
   // Metadata strings only; never retain LanguageModelChat instances past a request.
   private lastChatModelMeta: { id: string; name: string; vendor: string } | null = null;
 
-  constructor() {
+  constructor(private readonly globalState?: vscode.Memento) {
     const cfg = vscode.workspace.getConfiguration("vscodeHarness");
     const maxConcurrent = cfg.get<number>("maxConcurrentRequests", 1);
     const softCap = cfg.get<number>("inputTokenSoftCap", 160_000);
     this.gate = new ConcurrencyGate(maxConcurrent);
     this.budget = new TokenBudgetGuard(softCap);
+    const saved = globalState?.get<{ id: string; name: string; vendor: string }>(
+      "vscodeHarness.lastChatModelMeta"
+    );
+    if (saved?.id) {
+      this.lastChatModelMeta = saved;
+    }
   }
 
   refreshConfig(): void {
@@ -93,6 +139,9 @@ export class CopilotLlmClient {
       name: model.name || model.id,
       vendor: model.vendor || "chat",
     };
+    if (changed && this.globalState) {
+      void this.globalState.update("vscodeHarness.lastChatModelMeta", this.lastChatModelMeta);
+    }
     return changed;
   }
 
@@ -104,17 +153,44 @@ export class CopilotLlmClient {
     }
   }
 
-  async selectModel(preferredModel?: vscode.LanguageModelChat): Promise<vscode.LanguageModelChat> {
+  private matchModelByQuery(
+    models: vscode.LanguageModelChat[],
+    query: string
+  ): vscode.LanguageModelChat | undefined {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return undefined;
+    return (
+      models.find(
+        (m) => m.id.toLowerCase() === needle || (m.name && m.name.toLowerCase() === needle)
+      ) ??
+      models.find(
+        (m) =>
+          m.id.toLowerCase().includes(needle) ||
+          (m.name && m.name.toLowerCase().includes(needle)) ||
+          (m.family && m.family.toLowerCase().includes(needle))
+      )
+    );
+  }
+
+  async selectModel(
+    preferredModel?: vscode.LanguageModelChat,
+    role: "planner" | "worker" = "planner"
+  ): Promise<vscode.LanguageModelChat> {
     const cfg = vscode.workspace.getConfiguration("vscodeHarness");
+    const workerId = cfg.get<string>("workerModelId", "").trim();
     const pinnedId = cfg.get<string>("pinnedModelId", "").trim();
     const family = cfg.get<string>("modelFamily", "").trim();
     const allModels = await this.listAvailableModels();
 
+    if (role === "worker" && workerId) {
+      const workerMatch = this.matchModelByQuery(allModels, workerId);
+      if (workerMatch) {
+        return workerMatch;
+      }
+    }
+
     if (pinnedId) {
-      const needle = pinnedId.toLowerCase();
-      const pinned = allModels.find(
-        (m) => m.id.toLowerCase() === needle || (m.name && m.name.toLowerCase() === needle)
-      );
+      const pinned = this.matchModelByQuery(allModels, pinnedId);
       if (pinned) {
         return pinned;
       }
@@ -130,11 +206,7 @@ export class CopilotLlmClient {
       if (byFamily.length > 0) {
         return byFamily[0];
       }
-      const fuzzy = allModels.find(
-        (m) =>
-          m.family?.toLowerCase() === family.toLowerCase() ||
-          m.id.toLowerCase().includes(family.toLowerCase())
-      );
+      const fuzzy = this.matchModelByQuery(allModels, family);
       if (fuzzy) {
         return fuzzy;
       }
@@ -189,29 +261,82 @@ export class CopilotLlmClient {
   async sendPrompt(
     prompt: string,
     token: vscode.CancellationToken,
-    preferredModel?: vscode.LanguageModelChat
+    preferredModel?: vscode.LanguageModelChat,
+    attachments?: vscode.LanguageModelDataPart[],
+    role: "planner" | "worker" = "planner",
+    onWait?: (message: string) => void
   ): Promise<LlmReply> {
     const { text: boundedPrompt, tokens: inputTokens } = this.budget.trimText(prompt);
 
     return this.gate.run(async () => {
-      const model = await this.selectModel(preferredModel);
-      const messages = [vscode.LanguageModelChatMessage.User(boundedPrompt)];
-      const response = await model.sendRequest(messages, {}, token);
+      const model = await this.selectModel(preferredModel, role);
+      const max429Waits = 3;
 
-      let output = "";
-      for await (const fragment of response.text) {
-        if (token.isCancellationRequested) {
-          break;
+      for (let waitAttempt = 0; ; waitAttempt += 1) {
+        try {
+          let response: vscode.LanguageModelChatResponse;
+          if (attachments && attachments.length > 0) {
+            const parts: Array<vscode.LanguageModelTextPart | vscode.LanguageModelDataPart> = [
+              new vscode.LanguageModelTextPart(boundedPrompt),
+              ...attachments,
+            ];
+            try {
+              response = await model.sendRequest(
+                [vscode.LanguageModelChatMessage.User(parts)],
+                {},
+                token
+              );
+            } catch (attachErr) {
+              if (isRateLimitError(attachErr)) {
+                throw attachErr;
+              }
+              // Fall back to text-only only if provider rejects image parts.
+              response = await model.sendRequest(
+                [vscode.LanguageModelChatMessage.User(boundedPrompt)],
+                {},
+                token
+              );
+            }
+          } else {
+            response = await model.sendRequest(
+              [vscode.LanguageModelChatMessage.User(boundedPrompt)],
+              {},
+              token
+            );
+          }
+
+          let output = "";
+          for await (const fragment of response.text) {
+            if (token.isCancellationRequested) {
+              break;
+            }
+            output += fragment;
+          }
+
+          return {
+            text: output,
+            inputTokens,
+            outputTokens: estimateTokens(output),
+            modelId: model.id,
+          };
+        } catch (err) {
+          if (!isRateLimitError(err) || token.isCancellationRequested) {
+            throw err;
+          }
+          if (waitAttempt >= max429Waits) {
+            throw new RateLimitExhaustedError(
+              err instanceof Error ? err.message : String(err)
+            );
+          }
+          onWait?.(
+            `429 / eşzamanlı limit (${model.name || model.id}) — 10 saniye bekleniyor (${waitAttempt + 1}/${max429Waits})...`
+          );
+          await sleepWithCancel(10_000, token);
+          if (token.isCancellationRequested) {
+            throw new RateLimitExhaustedError("Cancelled during 429 wait");
+          }
         }
-        output += fragment;
       }
-
-      return {
-        text: output,
-        inputTokens,
-        outputTokens: estimateTokens(output),
-        modelId: model.id,
-      };
     });
   }
 }
