@@ -37,7 +37,7 @@ Copy-Item .env.example .env
 ```
 
 1. `.env` dosyasını açıp ortamınıza göre düzenleyin (`HARNESS_UI_URL`, `HARNESS_LDAP_USER`/`PASS`, varsa `NEO4J_URI`/`NEO4J_PASSWORD` ve `POSTGRES_RO_URI`).
-2. `architecture.manifest.json` içinde repo yollarını (`..\ui`, `..\bff`, `..\core` veya tam Windows yolları) güncelleyin veya VS Code'da `@harness /init` → `@harness /init apply` ile otomatik doldurun.
+2. `architecture.manifest.json` varsayılan şablondur (git takibindedir). Yerel yol ve URL değişiklikleriniz otomatik olarak `.gitignore` içindeki **`architecture.manifest.local.json`** dosyasına yazılır ve varsa öncelikli okunur (`@harness /init apply` veya UI'dan kaydettiğinizde otomatik oluşur).
 3. Önyüzdeki **Project** sekmesinden proje tipi, business açıklaması, high-level tag'ler ve her repo için ayrı `devUrl`, Sonar/Fortify URL ve aç/kapa ayarlarını düzenleyebilirsiniz.
 
 ---
@@ -149,3 +149,15 @@ Repolarınızı (`ui`, `bff`, `core` veya kendi repo adlarınız) tek VS Code pe
 - Eski sohbetten hafıza + pipeline çıkarımı: `@harness /absorb`
 - Canlı UI & Diagnostics: `Ctrl+Shift+P` → **`Harness: Open Live Execution Graph`** veya tarayıcıda **`http://127.0.0.1:8765`**
 - Tüm komutlar ve görev şablonları: [COMMANDS.md](./COMMANDS.md)
+
+---
+
+## Fork & Upstream Güncelleme (Konfigürasyonları Bozmadan)
+
+`.env`, `architecture.manifest.local.json`, `.harness/pipelines.json`, `.harness/memory.json` ve `.harness/runs/` `.gitignore` içindedir; UI/CLI'dan yaptığınız tüm yerel ayarlar bu dosyalarda kalır ve git takibindeki `architecture.manifest.json` şablonuna dokunulmaz. Forkunuzu upstream `main` ile çakışmasız güncellemek için:
+
+```powershell
+git remote add upstream https://github.com/dEMonaRE/vscode-harness.git
+git fetch upstream
+git rebase upstream/main
+```

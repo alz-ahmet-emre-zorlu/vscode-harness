@@ -36,6 +36,8 @@ Kurumsal ortamlarda birden fazla repodan (**ör. Angular 22 UI, Java 25 / Spring
    - Aynı VS Code penceresindeki paralel `@harness` sohbetleri tekil `ConcurrencyGate`'i paylaşır (Copilot eşzamanlı istek sınırı korunur) ve `activeRuns` haritasıyla bağımsız yönetilir.
    - `[repo:x]` ve `[group:x+y]` etiketleri backend'de sert `allowed_repos` kısıtına çevrilir; aynı repoyu hedefleyen iki koşu `next_ready_with_locks` ile sıraya alınır (`waiting_on_lock`).
    - Upstream kontrat değiştiğinde diğer aktif koşulara `Cross-run contract drift` uyarısı ve `INVALIDATED` işareti yayılır; `resolveWorkspaceFolder` çoklu workspace'te eşleşmeyen repoda sessizce ilk klasöre yazmaz.
+8. **Fork-Güvenli Yerel Konfigürasyon İzolasyonu:**
+   - `architecture.manifest.json` git takibindeki şablondur; `HARNESS_MANIFEST_PATH` açıkça verilmedikçe `load_settings()` varsa `architecture.manifest.local.json` dosyasını okur ve tüm UI/API/`@harness /init apply` yazımları `.gitignore` içindeki `architecture.manifest.local.json`'a yapılır (`.harness/pipelines.json` da git takibi dışındadır). Böylece fork'larda `upstream/main` güncellemesi yerel ayarları bozmaz ve PR'lara sızmaz.
 
 ---
 
@@ -60,3 +62,4 @@ cd ../extension && npm run compile
 - Eşzamanlı `vscode.lm` çağrı sınırını (`maxAllowedConcurrent: 2`) aşma.
 - Dosya yazımlarında `applyWorkspaceFile` içindeki path-traversal korumasını asla gevşetme.
 - `.env` veya gerçek kimlik bilgilerini loglama / repoya ekleme; keşifte yalnızca `.env.example` anahtar adlarını oku.
+- Runtime manifest yazımlarında git takibindeki `architecture.manifest.json` şablonunu kirletme; `cfg.manifest_write_path` (`architecture.manifest.local.json`) üzerinden yaz.
