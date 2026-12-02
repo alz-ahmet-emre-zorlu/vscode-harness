@@ -14,6 +14,48 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _as_str(val: Any, default: str = "") -> str:
+    if val is None:
+        return default
+    text = str(val)
+    return text if text != "" else default
+
+
+def _as_str_list(val: Any) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        stripped = val.strip()
+        return [stripped] if stripped else []
+    if isinstance(val, (list, tuple, set)):
+        return [str(x).strip() for x in val if x is not None and str(x).strip()]
+    return []
+
+
+def _extract_edge_endpoints(data: Any) -> tuple[str, str] | None:
+    if isinstance(data, (list, tuple)) and len(data) >= 2:
+        src = _as_str(data[0]).strip()
+        tgt = _as_str(data[1]).strip()
+        return (src, tgt) if src and tgt else None
+    if isinstance(data, dict):
+        src = _as_str(
+            data.get("source")
+            or data.get("from")
+            or data.get("from_node")
+            or data.get("src")
+            or data.get("parent")
+        ).strip()
+        tgt = _as_str(
+            data.get("target")
+            or data.get("to")
+            or data.get("to_node")
+            or data.get("dst")
+            or data.get("child")
+        ).strip()
+        return (src, tgt) if src and tgt else None
+    return None
+
+
 class NodeStatus(str, Enum):
     PENDING = "PENDING"
     RUNNING = "RUNNING"
@@ -197,6 +239,36 @@ class GateFinding(BaseModel):
     rationale: str = ""
     created_at: str = Field(default_factory=utc_now_iso)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_finding(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        out["id"] = _as_str(out.get("id"), uuid4().hex[:8])
+        out["repo"] = _as_str(out.get("repo"), "project")
+        out["tool"] = _as_str(out.get("tool"), "sonar")
+        raw_source = _as_str(out.get("source"), "mcp").lower()
+        out["source"] = raw_source if raw_source in {"mcp", "diagnostics", "cli"} else "mcp"
+        out["rule_id"] = _as_str(out.get("rule_id"))
+        out["finding_type"] = _as_str(out.get("finding_type"), "issue")
+        out["severity"] = _as_str(out.get("severity"), "MAJOR").upper()
+        out["message"] = _as_str(out.get("message") or out["rule_id"], "Gate finding")
+        out["file"] = _as_str(out.get("file"))
+        out["url"] = _as_str(out.get("url"))
+        out["rationale"] = _as_str(out.get("rationale"))
+        raw_status = _as_str(out.get("status"), "OPEN").upper()
+        out["status"] = raw_status if raw_status in {"OPEN", "FIXED", "FALSE_POSITIVE"} else "OPEN"
+        raw_line = out.get("line")
+        if raw_line is None or raw_line == "":
+            out["line"] = None
+        else:
+            try:
+                out["line"] = int(raw_line)
+            except (TypeError, ValueError):
+                out["line"] = None
+        return out
+
 
 class DagNode(BaseModel):
     id: str = Field(default_factory=lambda: uuid4().hex[:6])
@@ -224,12 +296,23 @@ class DagNode(BaseModel):
         if not isinstance(data, dict):
             return data
         out = dict(data)
-        if "depends_on" not in out and "dependsOn" in out:
-            out["depends_on"] = out["dependsOn"]
-        if not out.get("title"):
-            out["title"] = out.get("name") or out.get("id") or "Task Step"
-        if not out.get("id"):
-            out["id"] = uuid4().hex[:6]
+        raw_deps = out.get("depends_on")
+        if raw_deps is None:
+            raw_deps = out.get("dependsOn") if out.get("dependsOn") is not None else out.get("dependencies")
+        out["depends_on"] = _as_str_list(raw_deps)
+        out["id"] = _as_str(out.get("id"), uuid4().hex[:6])
+        out["title"] = _as_str(out.get("title") or out.get("name") or out["id"], "Task Step")
+        out["description"] = _as_str(out.get("description"))
+        out["repo"] = _as_str(out.get("repo"), "project")
+        out["diff"] = _as_str(out.get("diff"))
+        out["files_changed"] = _as_str_list(out.get("files_changed"))
+        out["logs"] = _as_str_list(out.get("logs"))
+        if "status" in out and out["status"] is not None:
+            raw_status = _as_str(out["status"], NodeStatus.PENDING.value).upper()
+            try:
+                out["status"] = NodeStatus(raw_status)
+            except ValueError:
+                out["status"] = NodeStatus.PENDING
         return out
 
 
@@ -242,15 +325,19 @@ class DagEdge(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _normalize_edge(cls, data: Any) -> Any:
+        endpoints = _extract_edge_endpoints(data)
+        if isinstance(data, (list, tuple)) and endpoints:
+            return {"id": f"{endpoints[0]}->{endpoints[1]}", "source": endpoints[0], "target": endpoints[1], "label": ""}
         if not isinstance(data, dict):
             return data
         out = dict(data)
-        if not out.get("source") and out.get("from"):
-            out["source"] = out["from"]
-        if not out.get("target") and out.get("to"):
-            out["target"] = out["to"]
-        if not out.get("id") and out.get("source") and out.get("target"):
+        if endpoints:
+            out["source"], out["target"] = endpoints
+        out["label"] = _as_str(out.get("label"))
+        if not _as_str(out.get("id")) and out.get("source") and out.get("target"):
             out["id"] = f"{out['source']}->{out['target']}"
+        elif "id" in out and out["id"] is not None:
+            out["id"] = str(out["id"])
         return out
 
 
@@ -277,6 +364,33 @@ class CreateRunRequest(BaseModel):
     nodes: list[DagNode] = Field(default_factory=list)
     edges: list[DagEdge] = Field(default_factory=list)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_run_request(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        out["goal"] = _as_str(out.get("goal"), "Autonomous task")
+        out["pipeline_name"] = _as_str(out.get("pipeline_name"))
+        out["allowed_repos"] = _as_str_list(out.get("allowed_repos"))
+        raw_nodes = out.get("nodes")
+        if raw_nodes is None:
+            raw_nodes = out.get("steps") if out.get("steps") is not None else out.get("tasks")
+        out["nodes"] = (
+            [n for n in raw_nodes if isinstance(n, (dict, DagNode))]
+            if isinstance(raw_nodes, list)
+            else []
+        )
+        raw_edges = out.get("edges")
+        if isinstance(raw_edges, list):
+            # Drop malformed/incomplete edges; DagEngine rebuilds edges from depends_on.
+            out["edges"] = [
+                e for e in raw_edges if isinstance(e, DagEdge) or _extract_edge_endpoints(e) is not None
+            ]
+        else:
+            out["edges"] = []
+        return out
+
 
 class NodeStatusUpdate(BaseModel):
     status: NodeStatus
@@ -302,6 +416,20 @@ class GateReportRequest(BaseModel):
     findings: list[GateFinding] = Field(default_factory=list)
     quality_gate_passed: bool = True
     require_reverify: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_report(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        raw_findings = out.get("findings")
+        out["findings"] = (
+            [f for f in raw_findings if isinstance(f, (dict, GateFinding))]
+            if isinstance(raw_findings, list)
+            else []
+        )
+        return out
 
 
 class BrowserInspectRequest(BaseModel):
@@ -334,10 +462,13 @@ class CreateMemoryRequest(BaseModel):
         if not isinstance(data, dict):
             return data
         out = dict(data)
-        if not out.get("content"):
-            out["content"] = out.get("summary") or out.get("text") or out.get("body") or ""
-        if not out.get("title") and out.get("content"):
-            out["title"] = str(out["content"])[:48]
+        out["scope"] = _as_str(out.get("scope"), "project")
+        content = _as_str(out.get("content") or out.get("summary") or out.get("text") or out.get("body"))
+        out["content"] = content
+        out["title"] = _as_str(out.get("title"), content[:48] or "Memory Note")
+        out["tags"] = _as_str_list(out.get("tags"))
+        raw_source = _as_str(out.get("source"), "manual").lower()
+        out["source"] = raw_source if raw_source in {"manual", "auto"} else "auto"
         return out
 
 
@@ -422,10 +553,12 @@ class CreatePipelineRequest(BaseModel):
         if not isinstance(data, dict):
             return data
         out = dict(data)
-        if not out.get("name") and out.get("title"):
-            out["name"] = out["title"]
-        if not out.get("default_goal") and out.get("goal"):
-            out["default_goal"] = out["goal"]
+        out["name"] = _as_str(out.get("name") or out.get("title"), "Pipeline")
+        out["description"] = _as_str(out.get("description"))
+        out["default_goal"] = _as_str(out.get("default_goal") or out.get("goal"))
+        out["repos"] = _as_str_list(out.get("repos"))
+        out["tags"] = _as_str_list(out.get("tags"))
+        out["pinned"] = bool(out.get("pinned", False))
         return out
 
 
@@ -456,6 +589,43 @@ class HistoryImportRequest(BaseModel):
     exported_chat_json: dict[str, Any] | None = None
     memories: list[CreateMemoryRequest] = Field(default_factory=list)
     pipelines: list[CreatePipelineRequest] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_history_import(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        out["transcript"] = _as_str(out.get("transcript"))
+        raw_memories = out.get("memories")
+        out["memories"] = (
+            [
+                m
+                for m in raw_memories
+                if isinstance(m, CreateMemoryRequest)
+                or (
+                    isinstance(m, dict)
+                    and any(m.get(k) for k in ("title", "content", "summary", "text", "body"))
+                )
+            ]
+            if isinstance(raw_memories, list)
+            else []
+        )
+        raw_pipelines = out.get("pipelines")
+        out["pipelines"] = (
+            [
+                p
+                for p in raw_pipelines
+                if isinstance(p, CreatePipelineRequest)
+                or (
+                    isinstance(p, dict)
+                    and any(p.get(k) for k in ("name", "title", "default_goal", "goal"))
+                )
+            ]
+            if isinstance(raw_pipelines, list)
+            else []
+        )
+        return out
 
 
 class HistoryImportResponse(BaseModel):

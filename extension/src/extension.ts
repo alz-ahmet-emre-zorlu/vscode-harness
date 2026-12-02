@@ -124,16 +124,31 @@ export function activate(context: vscode.ExtensionContext): void {
 
       try {
         if (command === "absorb") {
-          if (chatContext.history.length === 0) {
+          const mode = prompt.toLowerCase();
+          if (["project", "repos", "agents", "bootstrap"].includes(mode)) {
+            stream.progress("Scanning configured repos (AGENTS.md, DESIGN.md, SKILL.md, manifests) -> Neo4j...");
+            const res = await bridge.bootstrapProjectMemory();
             stream.markdown(
-              "Bu sohbette analiz edilecek önceki mesaj yok. Önceki bir Copilot sohbetini açıp en altına `@harness /absorb` yazabilir veya Graph UI -> Pipelines üzerinden `Chat: Export Chat...` JSON dosyasını içe aktarabilirsiniz."
+              `Proje dokümanları tarandı: **${res.memories_saved}** hafıza kaydı oluşturuldu (**${res.repos_scanned.join(", ") || "project"}**). Mod: \`${res.sync?.mode ?? "unknown"}\` (pending: ${res.sync?.pending_sync ?? 0}).`
             );
             return;
           }
-          stream.progress("Analyzing Copilot Chat history -> Neo4j memories & Pipelines...");
+
+          if (chatContext.history.length === 0 && !prompt) {
+            stream.markdown(
+              [
+                "Hafıza/Pipeline içe aktarmak için 3 yöntemden birini kullanın:",
+                "- `@harness /absorb project` — Manifestteki tüm repoların `AGENTS.md`, `DESIGN.md`, `SKILL.md`, `README.md` ve stack bilgilerini tarayıp doğrudan Neo4j'e yazar.",
+                "- `@harness /absorb <Copilot özeti veya JSON>` — Copilot Chat'ten aldığınız özeti ya da `{ \"memories\": [...], \"pipelines\": [...] }` JSON'unu doğrudan absorb eder.",
+                "- Mevcut bir Copilot sohbetinin en altına `@harness /absorb` yazarak o sohbeti özetleyip Neo4j + Pipelines'a aktarır (veya Graph UI -> **Pipelines** içinden JSON import yapabilirsiniz).",
+              ].join("\n")
+            );
+            return;
+          }
+          stream.progress("Analyzing summary / chat history -> Neo4j memories & Pipelines...");
           const res = await bridge.absorbChatHistory(chatContext.history, prompt, token);
           stream.markdown(
-            `Sohbet geçmişi işlendi: **${res.memories_saved}** hafıza kaydı (Neo4j/JSON) ve **${res.pipelines_created}** Pipeline oluşturuldu.`
+            `İşlem tamamlandı: **${res.memories_saved}** hafıza kaydı (Neo4j/JSON) ve **${res.pipelines_created}** Pipeline oluşturuldu.`
           );
           return;
         }

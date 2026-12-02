@@ -76,6 +76,77 @@ function extractJsonBlock(raw: string): string {
   return raw.trim();
 }
 
+function asStringList(val: unknown): string[] {
+  if (Array.isArray(val)) {
+    return val.map((x) => (x == null ? "" : String(x).trim())).filter(Boolean);
+  }
+  if (typeof val === "string" && val.trim()) {
+    return [val.trim()];
+  }
+  return [];
+}
+
+function normalizePlannedDag(
+  parsed: Record<string, unknown>,
+  repoKeys: string[],
+  goal: string
+): { nodes: Array<Record<string, unknown>>; edges: Array<Record<string, unknown>> } {
+  const rawNodes = Array.isArray(parsed.nodes)
+    ? parsed.nodes
+    : Array.isArray(parsed.steps)
+      ? parsed.steps
+      : [];
+
+  const nodes: Array<Record<string, unknown>> = rawNodes
+    .filter((n): n is Record<string, unknown> => Boolean(n && typeof n === "object"))
+    .map((n, idx) => {
+      const id = String(n.id ?? `n${idx + 1}`).trim() || `n${idx + 1}`;
+      const title = String(n.title ?? n.name ?? id).trim() || `Step ${idx + 1}`;
+      const description = typeof n.description === "string" ? n.description : "";
+      const repo =
+        typeof n.repo === "string" && n.repo.trim()
+          ? n.repo.trim()
+          : repoKeys[0] ?? "project";
+      const depends_on = asStringList(n.depends_on ?? n.dependsOn ?? n.dependencies);
+      return { id, title, description, repo, depends_on };
+    });
+
+  const rawEdges = Array.isArray(parsed.edges) ? parsed.edges : [];
+  const edges: Array<Record<string, unknown>> = [];
+  for (const e of rawEdges) {
+    if (Array.isArray(e) && e.length >= 2) {
+      const source = String(e[0] ?? "").trim();
+      const target = String(e[1] ?? "").trim();
+      if (source && target) {
+        edges.push({ id: `${source}->${target}`, source, target, label: "" });
+      }
+      continue;
+    }
+    if (e && typeof e === "object") {
+      const obj = e as Record<string, unknown>;
+      const source = String(
+        obj.source ?? obj.from ?? obj.from_node ?? obj.src ?? obj.parent ?? ""
+      ).trim();
+      const target = String(
+        obj.target ?? obj.to ?? obj.to_node ?? obj.dst ?? obj.child ?? ""
+      ).trim();
+      if (source && target) {
+        const id =
+          typeof obj.id === "string" && obj.id.trim()
+            ? obj.id.trim()
+            : `${source}->${target}`;
+        const label = typeof obj.label === "string" ? obj.label : "";
+        edges.push({ id, source, target, label });
+      }
+    }
+  }
+
+  if (nodes.length === 0) {
+    nodes.push({ id: "n1", title: "Execute goal", description: goal, repo: repoKeys[0] ?? "project", depends_on: [] });
+  }
+  return { nodes, edges };
+}
+
 export class OrchestratorBridge {
   constructor(
     private readonly backendUrl: string,
@@ -112,11 +183,54 @@ export class OrchestratorBridge {
     return { discovered: res.repos };
   }
 
+  async bootstrapProjectMemory(): Promise<{
+    memories_saved: number;
+    repos_scanned: string[];
+    sync?: { mode: string; pending_sync: number };
+  }> {
+    return this.requestJson("/api/memory/bootstrap", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
   async absorbChatHistory(
     history: ReadonlyArray<vscode.ChatRequestTurn | vscode.ChatResponseTurn>,
     focusHint: string,
     token: vscode.CancellationToken
   ): Promise<{ memories_saved: number; pipelines_created: number }> {
+    const hint = focusHint.trim();
+    if (hint) {
+      try {
+        const candidateJson = JSON.parse(extractJsonBlock(hint)) as Record<string, unknown>;
+        if (candidateJson && typeof candidateJson === "object") {
+          if (Array.isArray(candidateJson.requests)) {
+            return this.requestJson<{ memories_saved: number; pipelines_created: number }>(
+              "/api/history/import",
+              {
+                method: "POST",
+                body: JSON.stringify({ exported_chat_json: candidateJson }),
+              }
+            );
+          }
+          if (Array.isArray(candidateJson.memories) || Array.isArray(candidateJson.pipelines)) {
+            return this.requestJson<{ memories_saved: number; pipelines_created: number }>(
+              "/api/history/import",
+              {
+                method: "POST",
+                body: JSON.stringify({
+                  memories: Array.isArray(candidateJson.memories) ? candidateJson.memories : [],
+                  pipelines: Array.isArray(candidateJson.pipelines) ? candidateJson.pipelines : [],
+                }),
+              }
+            );
+          }
+        }
+      } catch {
+        // Not direct JSON; treat as focus hint or inline summary text below.
+      }
+    }
+
     const allTurns: string[] = [];
     for (const turn of history) {
       if (turn instanceof vscode.ChatRequestTurn) {
@@ -135,18 +249,21 @@ export class OrchestratorBridge {
     }
 
     let selectedTurns = allTurns.slice(-20);
-    const hint = focusHint.trim();
     if (hint) {
-      const keywords = hint
-        .toLowerCase()
-        .split(/\s+/)
-        .filter((w) => w.length >= 3);
-      if (keywords.length > 0) {
-        const matched = allTurns.filter((t) =>
-          keywords.some((kw) => t.toLowerCase().includes(kw))
-        );
-        if (matched.length > 0) {
-          selectedTurns = matched.slice(-20);
+      if (allTurns.length === 0) {
+        selectedTurns = [`USER: ${hint}`];
+      } else {
+        const keywords = hint
+          .toLowerCase()
+          .split(/\s+/)
+          .filter((w) => w.length >= 3);
+        if (keywords.length > 0) {
+          const matched = allTurns.filter((t) =>
+            keywords.some((kw) => t.toLowerCase().includes(kw))
+          );
+          if (matched.length > 0) {
+            selectedTurns = matched.slice(-20);
+          }
         }
       }
     }
@@ -159,12 +276,12 @@ export class OrchestratorBridge {
     const manifest = await this.requestJson<{ repos?: Record<string, unknown> }>("/api/manifest");
     const repoKeys = Object.keys(manifest.repos ?? {});
     const prompt = [
-      "Analyze the TAIL / FINAL portion of this VS Code Copilot Chat transcript.",
-      hint
+      "Analyze the TAIL / FINAL portion of this VS Code Copilot Chat transcript or project summary.",
+      hint && allTurns.length > 0
         ? `Focus specifically on topic: ${hint}`
-        : "Unless otherwise specified, prioritize the FINAL conclusions, agreed decisions, and remaining actionable tasks at the END of the conversation (ignore superseded earlier ideas).",
+        : "Prioritize architectural decisions, confirmed patterns, conventions, and remaining actionable tasks.",
       "Extract:",
-      "1. `memories`: final confirmed architectural decisions, root causes, library rules, or conventions (scope: `project` or one of `" + repoKeys.join(", ") + "`).",
+      "1. `memories`: confirmed architectural decisions, root causes, library rules, or conventions (scope: `project` or one of `" + repoKeys.join(", ") + "`).",
       "2. `pipelines`: actionable remaining tasks or repeatable workflows from the outcome, each with a clear `default_goal` using `[repo:<key>]` / `[group:...]` / `[project]` format.",
       "Return ONLY valid JSON: {\"memories\": [{\"scope\": \"project\", \"title\": \"...\", \"content\": \"...\", \"tags\": []}], \"pipelines\": [{\"name\": \"...\", \"description\": \"...\", \"repos\": [], \"default_goal\": \"...\", \"tags\": []}]}",
       "",
@@ -271,14 +388,10 @@ export class OrchestratorBridge {
 
     try {
       const reply = await this.llm.sendPrompt(prompt, token);
-      const parsed = JSON.parse(extractJsonBlock(reply.text)) as {
-        nodes?: Array<Record<string, unknown>>;
-        edges?: Array<Record<string, unknown>>;
-      };
-      if (Array.isArray(parsed.nodes) && parsed.nodes.length > 0) {
-        nodes = parsed.nodes;
-        edges = Array.isArray(parsed.edges) ? parsed.edges : [];
-      }
+      const parsed = JSON.parse(extractJsonBlock(reply.text)) as Record<string, unknown>;
+      const normalized = normalizePlannedDag(parsed, repoKeys, goal);
+      nodes = normalized.nodes;
+      edges = normalized.edges;
     } catch {
       // Fallback: build a pipeline matching whatever repos exist in manifest (1, 2, or N).
       if (repoKeys.length === 0) {

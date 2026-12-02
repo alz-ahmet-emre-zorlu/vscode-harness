@@ -703,3 +703,128 @@ def test_llm_schema_normalization_prevents_422(tmp_settings: HarnessSettings) ->
         assert imp.status_code == 200
         assert imp.json()["memories_saved"] == 1
         assert imp.json()["pipelines_created"] == 1
+
+
+def test_llm_endpoints_tolerate_nulls_aliases_and_malformed_edges(
+    tmp_settings: HarnessSettings,
+) -> None:
+    app = create_app(settings=tmp_settings)
+    with TestClient(app) as client:
+        run_resp = client.post(
+            "/api/runs",
+            json={
+                "goal": None,
+                "pipeline_name": None,
+                "allowed_repos": None,
+                "steps": [
+                    {
+                        "id": "n1",
+                        "title": "Core task",
+                        "description": None,
+                        "repo": None,
+                        "depends_on": None,
+                        "logs": None,
+                    },
+                    {
+                        "id": "n2",
+                        "name": "BFF task",
+                        "repo": "bff",
+                        "depends_on": "n1",
+                    },
+                ],
+                "edges": [
+                    {"from_node": "n1", "to_node": "n2", "label": None},
+                    ["n1", "n2"],
+                    {"broken": "edge_missing_endpoints"},
+                    None,
+                ],
+            },
+        )
+        assert run_resp.status_code == 200
+        data = run_resp.json()
+        assert data["nodes"][1]["depends_on"] == ["n1"]
+        assert any(e["source"] == "n1" and e["target"] == "n2" for e in data["edges"])
+
+        run_id = data["id"]
+        gate_resp = client.post(
+            f"/api/runs/{run_id}/nodes/n1/gates",
+            json={
+                "findings": [
+                    {
+                        "tool": "sonar",
+                        "source": "unknown_src",
+                        "rule_id": "java:S100",
+                        "severity": "major",
+                        "message": None,
+                        "line": "",
+                        "status": "false_positive",
+                        "rationale": None,
+                    },
+                    "ignored-non-dict",
+                ]
+            },
+        )
+        assert gate_resp.status_code == 200
+        finding = gate_resp.json()["nodes"][0]["gate_findings"][0]
+        assert finding["status"] == "FALSE_POSITIVE"
+        assert finding["source"] == "mcp"
+        assert finding["line"] is None
+
+        imp = client.post(
+            "/api/history/import",
+            json={
+                "transcript": None,
+                "memories": [
+                    {"scope": None, "summary": "Always run pytest", "tags": "pytest", "source": "llm"},
+                    {"scope": "project"},  # empty item skipped cleanly
+                ],
+                "pipelines": [
+                    {"title": "Quick check", "repos": "core", "tags": None, "goal": "[repo:core] check"},
+                    {},
+                ],
+            },
+        )
+        assert imp.status_code == 200
+        assert imp.json()["memories_saved"] == 1
+        assert imp.json()["pipelines_created"] == 1
+
+
+def test_memory_bootstrap_scans_agents_md_and_repos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.config import load_settings
+
+    monkeypatch.delenv("HARNESS_MANIFEST_PATH", raising=False)
+    harness_dir = tmp_path / "vscode-harness"
+    harness_dir.mkdir()
+    shutil.copy(REPO_ROOT / "architecture.manifest.json", harness_dir / "architecture.manifest.json")
+
+    ui_dir = tmp_path / "ui"
+    ui_dir.mkdir()
+    (ui_dir / "AGENTS.md").write_text("# UI Rules\nUse standalone components and LDAP auth.", encoding="utf-8")
+    (ui_dir / "DESIGN.md").write_text("# Design\nDark theme tokens.", encoding="utf-8")
+    (ui_dir / ".env").write_text("SECRET_TOKEN=must_never_be_imported\n", encoding="utf-8")
+
+    bff_dir = tmp_path / "bff"
+    bff_dir.mkdir()
+    (bff_dir / "SKILL.md").write_text("# BFF Skill\nExpose Swagger OpenAPI docs.", encoding="utf-8")
+
+    core_dir = tmp_path / "core"
+    core_dir.mkdir()
+    (core_dir / "README.md").write_text("# Core\nFlask + LangGraph orchestrator.", encoding="utf-8")
+
+    app = create_app(settings=load_settings(workspace_root=harness_dir))
+    with TestClient(app) as client:
+        boot = client.post("/api/memory/bootstrap")
+        assert boot.status_code == 200
+        payload = boot.json()
+        assert payload["memories_saved"] >= 6
+        assert set(payload["repos_scanned"]) >= {"ui", "bff", "core"}
+
+        mems = client.get("/api/memory").json()
+        all_content = "\n".join(m["content"] for m in mems)
+        assert "Use standalone components and LDAP auth." in all_content
+        assert "Dark theme tokens." in all_content
+        assert "Expose Swagger OpenAPI docs." in all_content
+        assert "SECRET_TOKEN" not in all_content
+        assert "must_never_be_imported" not in all_content

@@ -46,7 +46,7 @@ from .models import (
     VsCodeHeartbeatRequest,
 )
 from .pipelines import PipelineStore
-from .repo_discovery import discover_repo, discover_workspace_repos
+from .repo_discovery import discover_repo, discover_workspace_repos, extract_project_memories
 from .verifier import Verifier
 
 
@@ -464,6 +464,25 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         result = memory_store.try_reconnect_and_flush()
         await ws_manager.broadcast("MEMORY_UPDATE", result)
         return result
+
+    @app.post("/api/memory/bootstrap")
+    async def bootstrap_project_memory() -> dict[str, Any]:
+        entries, repos_scanned = extract_project_memories(
+            manifest, cfg.workspace_root, verifier.resolve_repo_dir
+        )
+        saved_ids: list[str] = []
+        for entry in entries:
+            saved = memory_store.add(entry)
+            saved_ids.append(saved.id)
+        await ws_manager.broadcast(
+            "MEMORY_UPDATE", {"bootstrapped": len(saved_ids), "repos": repos_scanned}
+        )
+        return {
+            "memories_saved": len(saved_ids),
+            "repos_scanned": repos_scanned,
+            "memory_ids": saved_ids,
+            "sync": memory_store.get_sync_status(),
+        }
 
     @app.delete("/api/memory/{entry_id}")
     async def delete_memory(entry_id: str) -> dict[str, bool]:

@@ -222,6 +222,7 @@ export function App() {
 
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
   const [memoryScope, setMemoryScope] = useState<MemoryScope>("all");
+  const [memoryNotice, setMemoryNotice] = useState("");
   const [newMemScope, setNewMemScope] = useState<MemoryScope>("project");
   const [newMemTitle, setNewMemTitle] = useState("");
   const [newMemContent, setNewMemContent] = useState("");
@@ -722,6 +723,14 @@ export function App() {
       const maybeJson = JSON.parse(chatImportText);
       if (maybeJson && Array.isArray(maybeJson.requests)) {
         body = { exported_chat_json: maybeJson };
+      } else if (
+        maybeJson &&
+        (Array.isArray(maybeJson.memories) || Array.isArray(maybeJson.pipelines))
+      ) {
+        body = {
+          memories: Array.isArray(maybeJson.memories) ? maybeJson.memories : [],
+          pipelines: Array.isArray(maybeJson.pipelines) ? maybeJson.pipelines : [],
+        };
       }
     } catch {
       // Plain text / markdown transcript.
@@ -764,6 +773,23 @@ export function App() {
       setManifest(await res.json());
       setProjNotice("Saved");
       setTimeout(() => setProjNotice(""), 2500);
+    }
+  }
+
+  async function bootstrapMemoryFromRepos() {
+    setMemoryNotice("Scanning repos (AGENTS.md, docs)...");
+    const res = await fetch(`${apiBase}/api/memory/bootstrap`, { method: "POST" });
+    if (res.ok) {
+      const data = await res.json();
+      setMemoryNotice(
+        `Bootstrapped ${data.memories_saved} memories from ${(data.repos_scanned ?? []).length} repo(s)`
+      );
+      fetchMemories(memoryScope).catch(() => {});
+      fetchHealth().catch(() => {});
+      fetchDiagnostics().catch(() => {});
+      setTimeout(() => setMemoryNotice(""), 4000);
+    } else {
+      setMemoryNotice("Bootstrap failed");
     }
   }
 
@@ -1541,7 +1567,11 @@ export function App() {
                       </option>
                     ))}
                   </select>
+                  <button onClick={bootstrapMemoryFromRepos}>
+                    Scan Repos (AGENTS.md)
+                  </button>
                 </div>
+                {memoryNotice && <span className="node-sub">{memoryNotice}</span>}
               </div>
 
               <div className="card col">

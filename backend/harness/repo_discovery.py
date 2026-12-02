@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Callable
 
 from .models import (
     CompanyLibraryPolicy,
     DiscoveredRepo,
     DiscoveryResult,
+    Manifest,
+    MemoryEntry,
     RepoConfig,
     RepoToolConfig,
 )
@@ -345,3 +348,125 @@ def discover_workspace_repos(
                 register(p)
 
     return DiscoveryResult(repos=discovered)
+
+
+BOOTSTRAP_DOC_FILES = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    "DESIGN.md",
+    "SKILL.md",
+    ".github/copilot-instructions.md",
+    "README.md",
+)
+
+
+def _read_safe_doc_excerpt(doc_path: Path, max_chars: int = 2500) -> str:
+    if doc_path.name.startswith(".env") or not doc_path.is_file():
+        return ""
+    return doc_path.read_text(encoding="utf-8", errors="ignore").strip()[:max_chars]
+
+
+def _collect_doc_memories(
+    base_dir: Path,
+    rel_candidates: list[str],
+    scope: str,
+    title_prefix: str,
+    limit: int = 6,
+) -> list[MemoryEntry]:
+    entries: list[MemoryEntry] = []
+    seen_paths: set[Path] = set()
+    for rel in rel_candidates:
+        if len(entries) >= limit:
+            break
+        candidate = (base_dir / rel).resolve()
+        if candidate in seen_paths:
+            continue
+        seen_paths.add(candidate)
+        excerpt = _read_safe_doc_excerpt(candidate)
+        if not excerpt:
+            continue
+        tags = ["bootstrap", Path(rel).name.lower()]
+        if scope != "project":
+            tags.insert(1, scope)
+        entries.append(
+            MemoryEntry(
+                scope=scope,
+                title=f"{title_prefix} — {rel}",
+                content=excerpt,
+                tags=tags,
+                source="auto",
+            )
+        )
+    return entries
+
+
+def extract_project_memories(
+    manifest: Manifest,
+    workspace_root: Path,
+    resolve_repo_dir: Callable[[str], Path],
+) -> tuple[list[MemoryEntry], list[str]]:
+    """Scan AGENTS.md/docs and manifest metadata into project/repo MemoryEntry items."""
+    entries: list[MemoryEntry] = []
+    repos_scanned: list[str] = []
+
+    repo_lines = [
+        f"- {k}: {r.label} ({r.stack or 'unknown'}) @ {r.path}"
+        + (f" | devUrl={r.devUrl}" if r.devUrl else "")
+        for k, r in manifest.repos.items()
+    ]
+    contract_lines = [f"- {c.source} -> {c.to}: {c.description}" for c in manifest.contracts]
+    overview_parts = [
+        f"Project: {manifest.project.name} ({manifest.project.projectType})",
+        f"Description: {manifest.project.description}" if manifest.project.description else "",
+        f"Business: {manifest.project.businessDescription}" if manifest.project.businessDescription else "",
+        f"Tags: {', '.join(manifest.project.tags)}" if manifest.project.tags else "",
+        f"Instructions: {manifest.project.customInstructions}" if manifest.project.customInstructions else "",
+        "Repos:\n" + "\n".join(repo_lines) if repo_lines else "Repos: none configured",
+        "Contracts:\n" + "\n".join(contract_lines) if contract_lines else "",
+    ]
+    entries.append(
+        MemoryEntry(
+            scope="project",
+            title=f"Project Overview: {manifest.project.name}",
+            content="\n".join(p for p in overview_parts if p),
+            tags=["bootstrap", "architecture"],
+            source="auto",
+        )
+    )
+
+    project_docs = list(dict.fromkeys(["AGENTS.md", "DESIGN.md", *manifest.skills]))
+    entries.extend(_collect_doc_memories(workspace_root, project_docs, "project", manifest.project.name))
+
+    for repo_key, repo_cfg in manifest.repos.items():
+        repos_scanned.append(repo_key)
+        repo_dir = resolve_repo_dir(repo_key)
+        libs = repo_cfg.companyLibraries
+        profile_lines = [
+            f"Label: {repo_cfg.label} | Key: {repo_key}",
+            f"Stack: {repo_cfg.stack or 'unknown'} | Path: {repo_cfg.path}",
+            f"Verify: {', '.join(repo_cfg.verifyCommands)}" if repo_cfg.verifyCommands else "",
+            f"devUrl: {repo_cfg.devUrl}" if repo_cfg.devUrl else "",
+            f"swaggerPath: {repo_cfg.swaggerPath}" if repo_cfg.swaggerPath else "",
+            f"Required libs: {', '.join(libs.required)}" if libs.required else "",
+            f"Preferred libs: {', '.join(libs.preferred)}" if libs.preferred else "",
+            f"Forbidden libs: {', '.join(libs.forbidden)}" if libs.forbidden else "",
+            (
+                "Meta: " + ", ".join(f"{mk}={mv}" for mk, mv in repo_cfg.extractedMeta.items())
+                if repo_cfg.extractedMeta
+                else ""
+            ),
+        ]
+        entries.append(
+            MemoryEntry(
+                scope=repo_key,
+                title=f"Repo Profile: {repo_cfg.label}",
+                content="\n".join(line for line in profile_lines if line),
+                tags=["bootstrap", repo_key],
+                source="auto",
+            )
+        )
+        if repo_dir.is_dir():
+            repo_docs = list(dict.fromkeys([*BOOTSTRAP_DOC_FILES, *repo_cfg.skills]))
+            entries.extend(_collect_doc_memories(repo_dir, repo_docs, repo_key, repo_cfg.label))
+
+    return entries, repos_scanned
