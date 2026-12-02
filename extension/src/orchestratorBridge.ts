@@ -259,6 +259,7 @@ export class OrchestratorBridge {
       "You are the planner for a multi-repo autonomous harness.",
       "Decompose the user goal into an ordered DAG JSON object with keys `nodes` and `edges`.",
       `Each node must have: id (short string like n1), title, description, repo (one of: ${allowedRepos}), depends_on (array of node ids).`,
+      'Each edge must have: id (e.g. "n1->n2"), source (node id), target (node id).',
       "Return ONLY valid JSON.",
       "",
       `Manifest summary: ${JSON.stringify(manifest).slice(0, 6000)}`,

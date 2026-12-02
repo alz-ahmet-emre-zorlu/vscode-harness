@@ -670,3 +670,36 @@ def test_parent_folder_discovery_and_selective_apply_delete(
         deleted = client.delete("/api/manifest/repos/ui")
         assert deleted.status_code == 200
         assert deleted.json()["repos"] == {}
+
+
+def test_llm_schema_normalization_prevents_422(tmp_settings: HarnessSettings) -> None:
+    app = create_app(settings=tmp_settings)
+    with TestClient(app) as client:
+        # Simulate LLM returning from/to edges and camelCase dependsOn/name nodes.
+        run_resp = client.post(
+            "/api/runs",
+            json={
+                "goal": "Fix multi-repo flow",
+                "nodes": [
+                    {"id": "n1", "name": "Step one", "repo": "core"},
+                    {"id": "n2", "name": "Step two", "repo": "bff", "dependsOn": ["n1"]},
+                ],
+                "edges": [{"from": "n1", "to": "n2"}],
+            },
+        )
+        assert run_resp.status_code == 200
+        data = run_resp.json()
+        assert data["edges"][0] == {"id": "n1->n2", "source": "n1", "target": "n2", "label": ""}
+        assert data["nodes"][1]["depends_on"] == ["n1"]
+
+        # Simulate /absorb LLM returning summary/title/goal variants.
+        imp = client.post(
+            "/api/history/import",
+            json={
+                "memories": [{"scope": "project", "summary": "Use LDAP cookie"}],
+                "pipelines": [{"title": "Absorbed Job", "goal": "[repo:ui] Fix graph"}],
+            },
+        )
+        assert imp.status_code == 200
+        assert imp.json()["memories_saved"] == 1
+        assert imp.json()["pipelines_created"] == 1

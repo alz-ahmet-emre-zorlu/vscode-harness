@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 def utc_now_iso() -> str:
@@ -199,7 +199,7 @@ class GateFinding(BaseModel):
 
 
 class DagNode(BaseModel):
-    id: str
+    id: str = Field(default_factory=lambda: uuid4().hex[:6])
     title: str
     description: str = ""
     repo: RepoTarget = "project"
@@ -218,12 +218,40 @@ class DagNode(BaseModel):
     manual_prompt: str | None = None
     contract_touched: bool = False
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_node(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if "depends_on" not in out and "dependsOn" in out:
+            out["depends_on"] = out["dependsOn"]
+        if not out.get("title"):
+            out["title"] = out.get("name") or out.get("id") or "Task Step"
+        if not out.get("id"):
+            out["id"] = uuid4().hex[:6]
+        return out
+
 
 class DagEdge(BaseModel):
     id: str
     source: str
     target: str
     label: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_edge(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if not out.get("source") and out.get("from"):
+            out["source"] = out["from"]
+        if not out.get("target") and out.get("to"):
+            out["target"] = out["to"]
+        if not out.get("id") and out.get("source") and out.get("target"):
+            out["id"] = f"{out['source']}->{out['target']}"
+        return out
 
 
 class DagRun(BaseModel):
@@ -300,6 +328,18 @@ class CreateMemoryRequest(BaseModel):
     tags: list[str] = Field(default_factory=list)
     source: Literal["manual", "auto"] = "manual"
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_memory(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if not out.get("content"):
+            out["content"] = out.get("summary") or out.get("text") or out.get("body") or ""
+        if not out.get("title") and out.get("content"):
+            out["title"] = str(out["content"])[:48]
+        return out
+
 
 class ContextBuildRequest(BaseModel):
     file_snippets: dict[str, str] = Field(default_factory=dict)
@@ -375,6 +415,18 @@ class CreatePipelineRequest(BaseModel):
     default_goal: str = ""
     tags: list[str] = Field(default_factory=list)
     pinned: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_pipeline(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if not out.get("name") and out.get("title"):
+            out["name"] = out["title"]
+        if not out.get("default_goal") and out.get("goal"):
+            out["default_goal"] = out["goal"]
+        return out
 
 
 class ExecutionSummary(BaseModel):
