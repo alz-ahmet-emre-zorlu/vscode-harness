@@ -124,6 +124,9 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
     async def emit_run(run: DagRun) -> None:
         memory_store.sync_run(run)
         await ws_manager.broadcast("GRAPH_UPDATE", run.model_dump(mode="json"))
+        for affected in engine.consume_affected_runs():
+            memory_store.sync_run(affected)
+            await ws_manager.broadcast("GRAPH_UPDATE", affected.model_dump(mode="json"))
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -289,10 +292,12 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
             run = engine.get_run(run_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        node = engine.next_ready_node(run_id)
+        node, locked_repos = engine.next_ready_with_locks(run_id)
         return {
             "run_status": run.status,
             "paused": run.paused,
+            "waiting_on_lock": bool(locked_repos) and node is None,
+            "locked_repos": locked_repos,
             "node": node.model_dump(mode="json") if node else None,
         }
 

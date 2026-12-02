@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 
 from .models import (
@@ -23,6 +24,21 @@ from .models import (
 )
 
 READY_STATUSES = {NodeStatus.PENDING, NodeStatus.RETRYING, NodeStatus.INVALIDATED}
+ACTIVE_LOCK_STATUSES = {NodeStatus.RUNNING, NodeStatus.VERIFYING}
+
+
+def parse_scope_from_goal(goal: str) -> list[str]:
+    """Extract strict repo scope from `[repo:x]` or `[group:x+y]` tags."""
+    if re.search(r"\[project\]", goal, re.IGNORECASE):
+        return []
+    repos: list[str] = []
+    for match in re.finditer(r"\[(repo|group):([^\]]+)\]", goal, re.IGNORECASE):
+        raw = match.group(2)
+        for part in re.split(r"[+,]", raw):
+            clean = part.strip()
+            if clean and clean not in repos:
+                repos.append(clean)
+    return repos
 
 
 class DagEngine:
@@ -32,6 +48,7 @@ class DagEngine:
         self.manifest = manifest
         self.state_dir = state_dir
         self._runs: dict[str, DagRun] = {}
+        self._affected_runs: list[DagRun] = []
         if self.state_dir is not None:
             (self.state_dir / "runs").mkdir(parents=True, exist_ok=True)
             self._load_persisted_runs()
@@ -61,14 +78,31 @@ class DagEngine:
 
     def create_run(self, req: CreateRunRequest) -> DagRun:
         default_retries = self.manifest.project.maxRetries
+        allowed = list(req.allowed_repos) if req.allowed_repos else parse_scope_from_goal(req.goal)
+        allowed_set = set(allowed)
+        warnings: list[str] = []
+
         nodes: list[DagNode] = []
+        dropped_ids: set[str] = set()
         for node in req.nodes:
+            if allowed_set and node.repo not in allowed_set:
+                dropped_ids.add(node.id)
+                warnings.append(
+                    f"Dropped out-of-scope node '{node.id}' ({node.repo}); allowed_repos={allowed}"
+                )
+                continue
             copy = node.model_copy(deep=True)
             if copy.max_retries <= 0:
                 copy.max_retries = default_retries
             nodes.append(copy)
 
-        edges = list(req.edges)
+        if dropped_ids:
+            kept_ids = {n.id for n in nodes}
+            for n in nodes:
+                n.depends_on = [d for d in n.depends_on if d in kept_ids]
+
+        kept_ids = {n.id for n in nodes}
+        edges = [e for e in req.edges if e.source in kept_ids and e.target in kept_ids]
         existing_pairs = {(e.source, e.target) for e in edges}
         for node in nodes:
             for dep in node.depends_on:
@@ -86,6 +120,8 @@ class DagEngine:
             goal=req.goal,
             pipeline_id=req.pipeline_id,
             pipeline_name=req.pipeline_name,
+            allowed_repos=allowed,
+            warnings=warnings,
             nodes=nodes,
             edges=edges,
         )
@@ -171,11 +207,23 @@ class DagEngine:
                 return node
         raise KeyError(f"Node not found: {node_id}")
 
-    def next_ready_node(self, run_id: str) -> DagNode | None:
+    def locked_repos_for_other_runs(self, run_id: str) -> set[str]:
+        locked: set[str] = set()
+        for other in self._runs.values():
+            if other.id == run_id or other.paused or other.status != "RUNNING":
+                continue
+            for n in other.nodes:
+                if n.status in ACTIVE_LOCK_STATUSES:
+                    locked.add(n.repo)
+        return locked
+
+    def next_ready_with_locks(self, run_id: str) -> tuple[DagNode | None, list[str]]:
         run = self.get_run(run_id)
         if run.paused or run.status != "RUNNING":
-            return None
+            return None, []
 
+        locked = self.locked_repos_for_other_runs(run_id)
+        waiting_on: list[str] = []
         status_by_id = {n.id: n.status for n in run.nodes}
         for node in run.nodes:
             if node.status not in READY_STATUSES:
@@ -184,9 +232,23 @@ class DagEngine:
                 status_by_id.get(dep_id) == NodeStatus.DONE
                 for dep_id in node.depends_on
             )
-            if deps_done:
-                return node
-        return None
+            if not deps_done:
+                continue
+            if node.repo in locked:
+                if node.repo not in waiting_on:
+                    waiting_on.append(node.repo)
+                continue
+            return node, waiting_on
+        return None, waiting_on
+
+    def next_ready_node(self, run_id: str) -> DagNode | None:
+        node, _waiting = self.next_ready_with_locks(run_id)
+        return node
+
+    def consume_affected_runs(self) -> list[DagRun]:
+        items = list(self._affected_runs)
+        self._affected_runs.clear()
+        return items
 
     def update_node_status(
         self, run_id: str, node_id: str, update: NodeStatusUpdate
@@ -414,6 +476,31 @@ class DagEngine:
                     f"[{utc_now_iso()}] Marked INVALIDATED due to contract change in {changed_repo} ({source_node_id})"
                 )
                 invalidated_ids.append(candidate.id)
+
+        # Cross-run contract drift detection for parallel active runs.
+        for other in self._runs.values():
+            if other.id == run.id or other.status != "RUNNING":
+                continue
+            touches_downstream = any(n.repo in downstream for n in other.nodes)
+            if not touches_downstream:
+                continue
+            msg = (
+                f"[{utc_now_iso()}] Cross-run contract drift: run '{run.id}' modified "
+                f"'{changed_repo}' ({source_node_id}), which affects downstream repos {sorted(downstream)}."
+            )
+            if msg not in other.warnings:
+                other.warnings.append(msg)
+            for other_node in other.nodes:
+                if other_node.repo in downstream and other_node.status == NodeStatus.DONE:
+                    other_node.status = NodeStatus.INVALIDATED
+                    other_node.retries = 0
+                    other_node.logs.append(msg)
+            self._recompute_run_status(other)
+            other.updated_at = utc_now_iso()
+            self._persist_run(other)
+            if other not in self._affected_runs:
+                self._affected_runs.append(other)
+
         return invalidated_ids
 
     def pause_run(self, run_id: str) -> DagRun:

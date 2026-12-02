@@ -3,7 +3,7 @@ import { GraphPanel } from "./graphPanel";
 import { CopilotLlmClient } from "./llmClient";
 import { BackendDagRun, OrchestratorBridge } from "./orchestratorBridge";
 
-let activeRunId: string | null = null;
+const activeRuns = new Map<string, { id: string; goal: string }>();
 let lastUiTaskNotificationId: string | null = null;
 
 function getBackendUrl(): string {
@@ -49,13 +49,27 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.commands.registerCommand("vscode-harness.stopActiveRun", async () => {
-      if (!activeRunId) {
+      if (activeRuns.size === 0) {
         vscode.window.showInformationMessage("No active Harness run to pause.");
         return;
       }
       const bridge = new OrchestratorBridge(getBackendUrl(), llm);
-      await bridge.requestJson(`/api/runs/${activeRunId}/pause`, { method: "POST" });
-      vscode.window.showInformationMessage(`Paused Harness run ${activeRunId}.`);
+      let targetId: string | undefined;
+      if (activeRuns.size === 1) {
+        targetId = activeRuns.keys().next().value;
+      } else {
+        const picked = await vscode.window.showQuickPick(
+          Array.from(activeRuns.values()).map((r) => ({
+            label: r.id,
+            description: r.goal,
+          })),
+          { placeHolder: "Select active Harness run to pause" }
+        );
+        targetId = picked?.label;
+      }
+      if (!targetId) return;
+      await bridge.requestJson(`/api/runs/${targetId}/pause`, { method: "POST" });
+      vscode.window.showInformationMessage(`Paused Harness run ${targetId}.`);
     })
   );
 
@@ -160,16 +174,46 @@ export function activate(context: vscode.ExtensionContext): void {
         }
 
         if (command === "stop") {
-          if (!activeRunId) {
+          if (activeRuns.size === 0 && !prompt) {
             stream.markdown("No active run to pause.");
             return;
           }
-          await bridge.requestJson(`/api/runs/${activeRunId}/pause`, { method: "POST" });
-          stream.markdown(`Paused run \`${activeRunId}\`.`);
+          if (prompt.toLowerCase() === "all") {
+            const ids = Array.from(activeRuns.keys());
+            for (const id of ids) {
+              await bridge.requestJson(`/api/runs/${id}/pause`, { method: "POST" });
+            }
+            stream.markdown(`Paused ${ids.length} run(s): ${ids.map((id) => `\`${id}\``).join(", ")}.`);
+            return;
+          }
+          if (prompt) {
+            await bridge.requestJson(`/api/runs/${prompt}/pause`, { method: "POST" });
+            stream.markdown(`Paused run \`${prompt}\`.`);
+            return;
+          }
+          if (activeRuns.size === 1) {
+            const onlyId = activeRuns.keys().next().value as string;
+            await bridge.requestJson(`/api/runs/${onlyId}/pause`, { method: "POST" });
+            stream.markdown(`Paused run \`${onlyId}\`.`);
+            return;
+          }
+          const list = Array.from(activeRuns.values())
+            .map((r) => `- \`${r.id}\`: ${r.goal}`)
+            .join("\n");
+          stream.markdown(
+            `Multiple runs active. Specify \`@harness /stop <runId>\` or \`@harness /stop all\`:\n${list}`
+          );
           return;
         }
 
         if (command === "status") {
+          if (activeRuns.size > 0) {
+            const activeLines = Array.from(activeRuns.values()).map(
+              (r) => `- \`${r.id}\` (**RUNNING**): ${r.goal}`
+            );
+            stream.markdown(`Active runs (${activeRuns.size}):\n${activeLines.join("\n")}`);
+            return;
+          }
           const runs = await bridge.requestJson<BackendDagRun[]>("/api/runs");
           if (runs.length === 0) {
             stream.markdown("No runs found.");
@@ -267,11 +311,15 @@ export function activate(context: vscode.ExtensionContext): void {
         GraphPanel.createOrShow(context.extensionUri, getBackendUrl());
         stream.progress("Planning multi-repo DAG via Copilot LM...");
         const run = await bridge.planRun(prompt, token);
-        activeRunId = run.id;
+        activeRuns.set(run.id, { id: run.id, goal: run.goal });
         stream.markdown(
           `Created DAG run \`${run.id}\` with **${run.nodes.length}** nodes. Starting autonomous loop...\n\n`
         );
-        await bridge.executeLoop(run.id, stream, token);
+        try {
+          await bridge.executeLoop(run.id, stream, token);
+        } finally {
+          activeRuns.delete(run.id);
+        }
       } catch (err) {
         stream.markdown(
           `Harness error: ${err instanceof Error ? err.message : String(err)}`
@@ -284,5 +332,5 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): void {
-  activeRunId = null;
+  activeRuns.clear();
 }

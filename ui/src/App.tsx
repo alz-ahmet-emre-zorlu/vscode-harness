@@ -831,6 +831,29 @@ export function App() {
         {taskNotice && <span className="pill ok">{taskNotice}</span>}
       </div>
 
+      {runs.some((r) => r.status === "RUNNING") && (
+        <div className="taskbar" style={{ paddingTop: 4, paddingBottom: 4 }}>
+          <span className="node-sub">Active Parallel Runs:</span>
+          {runs
+            .filter((r) => r.status === "RUNNING")
+            .map((r) => (
+              <button
+                key={r.id}
+                className={activeRun?.id === r.id ? "active" : ""}
+                onClick={() => {
+                  setSelectedRunId(r.id);
+                  setLayer("execution");
+                }}
+              >
+                ● {r.id}{" "}
+                {r.allowed_repos && r.allowed_repos.length > 0
+                  ? `[${r.allowed_repos.join("+")}]`
+                  : "[project]"}
+              </button>
+            ))}
+        </div>
+      )}
+
       <div className="main">
         <div className="canvas-wrap">
           {layer === "pipelines" ? (
@@ -1204,6 +1227,21 @@ export function App() {
         </div>
 
         <aside className="drawer">
+          {drawerTab === "inspector" &&
+            activeRun?.warnings &&
+            activeRun.warnings.length > 0 && (
+              <div>
+                <h4 className="section-title">Run Warnings &amp; Cross-Run Drift</h4>
+                <div className="card col">
+                  {activeRun.warnings.map((w, idx) => (
+                    <span key={idx} className="pill warn" style={{ borderRadius: 6 }}>
+                      {w}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
           {drawerTab === "inspector" &&
             (selectedNode ? (
               <>

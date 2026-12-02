@@ -231,6 +231,8 @@ class DagRun(BaseModel):
     goal: str
     pipeline_id: str | None = None
     pipeline_name: str = ""
+    allowed_repos: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
     status: Literal["RUNNING", "PAUSED", "COMPLETED", "FAILED"] = "RUNNING"
     paused: bool = False
     nodes: list[DagNode] = Field(default_factory=list)
@@ -243,6 +245,7 @@ class CreateRunRequest(BaseModel):
     goal: str
     pipeline_id: str | None = None
     pipeline_name: str = ""
+    allowed_repos: list[str] = Field(default_factory=list)
     nodes: list[DagNode] = Field(default_factory=list)
     edges: list[DagEdge] = Field(default_factory=list)
 

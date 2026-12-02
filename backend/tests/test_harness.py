@@ -517,3 +517,59 @@ def test_diagnostics_endpoint_and_vscode_heartbeat(tmp_settings: HarnessSettings
         assert data["gates_summary"]["fortify_mcp_active"] is False
         assert any(s["path"] == "AGENTS.md" and s["exists"] is True for s in data["skills"])
         assert len(data["repos"]) == 3
+
+
+def test_parallel_runs_scope_lock_and_cross_run_drift(tmp_settings: HarnessSettings) -> None:
+    app = create_app(settings=tmp_settings)
+    with TestClient(app) as client:
+        # 1) Feature A scoped to [group:core+bff] drops out-of-scope ui node.
+        run_a = client.post(
+            "/api/runs",
+            json={
+                "goal": "[group:core+bff] Add embeddings endpoint & BFF route",
+                "nodes": [
+                    {"id": "a1", "title": "Core route", "repo": "core"},
+                    {"id": "a2", "title": "BFF route", "repo": "bff", "depends_on": ["a1"]},
+                    {"id": "a3", "title": "Sneaky UI edit", "repo": "ui", "depends_on": ["a2"]},
+                ],
+            },
+        ).json()
+        assert run_a["allowed_repos"] == ["core", "bff"]
+        assert [n["id"] for n in run_a["nodes"]] == ["a1", "a2"]
+        assert any("Dropped out-of-scope node 'a3'" in w for w in run_a["warnings"])
+
+        # 2) Feature B scoped to [repo:ui] starts in parallel without waiting on Feature A's core node.
+        run_b = client.post(
+            "/api/runs",
+            json={
+                "goal": "[repo:ui] Polish dependency graph",
+                "nodes": [{"id": "b1", "title": "Polish graph", "repo": "ui"}],
+            },
+        ).json()
+        client.post(f"/api/runs/{run_a['id']}/nodes/a1/status", json={"status": "RUNNING"})
+        nxt_b = client.get(f"/api/runs/{run_b['id']}/next").json()
+        assert nxt_b["node"]["id"] == "b1"
+        assert nxt_b["waiting_on_lock"] is False
+
+        # 3) A 3rd run touching ui must wait while Feature B holds the ui repo lock.
+        client.post(f"/api/runs/{run_b['id']}/nodes/b1/status", json={"status": "RUNNING"})
+        run_c = client.post(
+            "/api/runs",
+            json={
+                "goal": "[repo:ui] Adjust admin table",
+                "nodes": [{"id": "c1", "title": "Admin table", "repo": "ui"}],
+            },
+        ).json()
+        nxt_c = client.get(f"/api/runs/{run_c['id']}/next").json()
+        assert nxt_c["node"] is None
+        assert nxt_c["waiting_on_lock"] is True
+        assert nxt_c["locked_repos"] == ["ui"]
+
+        # 4) Feature A completes bff with contract_touched=True -> emits drift warning onto active Feature B (ui).
+        client.post(f"/api/runs/{run_a['id']}/nodes/a1/status", json={"status": "DONE"})
+        client.post(
+            f"/api/runs/{run_a['id']}/nodes/a2/status",
+            json={"status": "DONE", "contract_touched": True},
+        )
+        refreshed_b = client.get(f"/api/runs/{run_b['id']}").json()
+        assert any("Cross-run contract drift" in w for w in refreshed_b["warnings"])

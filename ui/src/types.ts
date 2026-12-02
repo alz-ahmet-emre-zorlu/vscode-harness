@@ -89,6 +89,8 @@ export interface DagRun {
   goal: string;
   pipeline_id?: string | null;
   pipeline_name?: string;
+  allowed_repos?: string[];
+  warnings?: string[];
   status: "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED";
   paused: boolean;
   nodes: DagNode[];

@@ -322,10 +322,19 @@ export class OrchestratorBridge {
       const nextResp = await this.requestJson<{
         run_status: string;
         paused: boolean;
+        waiting_on_lock?: boolean;
+        locked_repos?: string[];
         node: BackendDagNode | null;
       }>(`/api/runs/${runId}/next`);
 
       if (!nextResp.node) {
+        if (nextResp.waiting_on_lock && !nextResp.paused && nextResp.run_status === "RUNNING") {
+          stream.progress(
+            `Waiting for repo lock (${(nextResp.locked_repos ?? []).join(", ")}) held by another active run...`
+          );
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          continue;
+        }
         const finalRun = await this.requestJson<BackendDagRun>(`/api/runs/${runId}`);
         stream.markdown(
           `\nRun \`${runId}\` finished with status **${finalRun.status}**.\n`
@@ -514,9 +523,14 @@ export class OrchestratorBridge {
     if (!folders || folders.length === 0) {
       return undefined;
     }
-    return (
-      folders.find((f) => f.name.toLowerCase() === repo.toLowerCase()) ?? folders[0]
-    );
+    const exact = folders.find((f) => f.name.toLowerCase() === repo.toLowerCase());
+    if (exact) {
+      return exact;
+    }
+    if (folders.length === 1 && (repo === "project" || repo === folders[0].name)) {
+      return folders[0];
+    }
+    return undefined;
   }
 
   private async applyWorkspaceFile(
@@ -526,7 +540,9 @@ export class OrchestratorBridge {
   ): Promise<string | null> {
     const matchingFolder = this.resolveWorkspaceFolder(repo);
     if (!matchingFolder) {
-      return null;
+      throw new Error(
+        `No workspace folder matches target repo '${repo}'. Ensure the multi-root workspace contains a folder named '${repo}'.`
+      );
     }
 
     const rootFs = path.resolve(matchingFolder.uri.fsPath);
