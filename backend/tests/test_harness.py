@@ -1108,3 +1108,96 @@ def test_planned_run_lifecycle_start_hold_and_handoff(
         assert held["status"] == "PLANNED"
         assert held["paused"] is True
         assert any("429 backoff parked" in w for w in held["warnings"])
+
+
+def test_scorecard_aggregates_models_repos_and_errors(
+    tmp_settings: HarnessSettings,
+) -> None:
+    app = create_app(settings=tmp_settings)
+    with TestClient(app) as client:
+        r1 = client.post(
+            "/api/runs",
+            json={
+                "goal": "Feature A",
+                "planner_model": "allianz-custom",
+                "nodes": [
+                    {"id": "n1", "title": "Core", "repo": "core"},
+                    {"id": "n2", "title": "BFF", "repo": "bff", "depends_on": ["n1"]},
+                ],
+            },
+        ).json()
+        client.post(
+            f"/api/runs/{r1['id']}/nodes/n1/status",
+            json={"status": "DONE", "input_tokens": 1000, "output_tokens": 500, "model_id": "gpt-6-luna"},
+        )
+        client.post(
+            f"/api/runs/{r1['id']}/nodes/n2/status",
+            json={"status": "RETRYING", "error": "Checkstyle violation"},
+        )
+        client.post(
+            f"/api/runs/{r1['id']}/nodes/n2/status",
+            json={"status": "DONE", "input_tokens": 800, "output_tokens": 300, "model_id": "allianz-custom"},
+        )
+
+        sc = client.get("/api/metrics/scorecard")
+        assert sc.status_code == 200
+        body = sc.json()
+        assert body["summary"]["total_runs"] == 1
+        assert body["summary"]["completed"] == 1
+        assert body["summary"]["first_pass_node_rate_pct"] == 50.0
+        models = {m["model"]: m for m in body["by_model"]}
+        assert models["gpt-6-luna"]["first_pass_rate_pct"] == 100.0
+        assert models["allianz-custom"]["avg_retries"] == 1.0
+        assert body["top_errors"][0]["message"] == "Checkstyle violation"
+
+
+def test_blueprint_instantiate_and_save_run_as_blueprint(
+    tmp_settings: HarnessSettings,
+) -> None:
+    app = create_app(settings=tmp_settings)
+    with TestClient(app) as client:
+        inst = client.post(
+            "/api/pipelines/full-stack-feature/instantiate",
+            json={
+                "variables": {"feature": "AuditLog", "endpoint": "/api/v1/audit"},
+                "initial_status": "PLANNED",
+                "ticket_key": "LP-142",
+            },
+        )
+        assert inst.status_code == 200
+        run = inst.json()
+        assert run["status"] == "PLANNED"
+        assert run["ticket_key"] == "LP-142"
+        assert "AuditLog" in run["goal"]
+        assert "/api/v1/audit" in run["nodes"][0]["description"]
+        assert len(run["nodes"]) == 3
+
+        saved_bp = client.post(
+            f"/api/runs/{run['id']}/save-blueprint",
+            json={"name": "Saved Audit Blueprint", "variables": ["feature"]},
+        )
+        assert saved_bp.status_code == 200
+        bp = saved_bp.json()
+        assert bp["name"] == "Saved Audit Blueprint"
+        assert len(bp["nodes_template"]) == 3
+
+
+def test_diagnostics_reports_jira_mcp_and_ticket_key_on_run(
+    tmp_settings: HarnessSettings,
+) -> None:
+    app = create_app(settings=tmp_settings)
+    with TestClient(app) as client:
+        hb = client.post(
+            "/api/diagnostics/vscode",
+            json={
+                "copilot_model": "gpt-6-luna",
+                "discovered_tools": [
+                    {"name": "jira_get_issue", "category": "jira", "description": "Read Jira ticket"},
+                    {"name": "fortify_list_issues", "category": "fortify", "description": "Read Fortify SAST"},
+                ],
+            },
+        )
+        assert hb.status_code == 200
+        diag = client.get("/api/diagnostics").json()
+        assert diag["gates_summary"]["jira_mcp_active"] is True
+        assert diag["gates_summary"]["fortify_mcp_active"] is True

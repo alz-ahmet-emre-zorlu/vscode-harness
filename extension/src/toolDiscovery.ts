@@ -5,7 +5,7 @@ export interface DiscoveredToolInfo {
   name: string;
   description: string;
   tags: readonly string[];
-  category: "sonar" | "fortify" | "standards" | "other";
+  category: "sonar" | "fortify" | "standards" | "jira" | "other";
 }
 
 export interface DiagnosticFindingSummary {
@@ -35,6 +35,8 @@ function classifyTool(
   if (match(keywords.sonar, ["sonar", "sonarqube", "sonarlint"])) return "sonar";
   if (match(keywords.fortify, ["fortify", "sast", "fod"])) return "fortify";
   if (match(keywords.standards, ["lint", "style", "standard", "guideline"])) return "standards";
+  if (match(undefined, ["jira", "ticket", "sprint", "backlog", "atlassian"])) return "jira";
+  if (hay.includes("issue") && !hay.includes("sonar") && !hay.includes("fortify")) return "jira";
   return "other";
 }
 
@@ -128,4 +130,91 @@ export function formatToolAndDiagnosticContext(
   }
 
   return lines.join("\n");
+}
+
+const WRITE_TOOL_VERBS = ["create", "update", "comment", "delete", "transition", "edit", "assign", "close", "dismiss"];
+
+export function findJiraIssueTool(): vscode.LanguageModelToolInformation | undefined {
+  const rawTools = vscode.lm.tools ?? [];
+  const jiraCandidates = rawTools.filter((t) => {
+    const hay = `${t.name} ${t.description ?? ""}`.toLowerCase();
+    const isJira = hay.includes("jira") || hay.includes("ticket") || hay.includes("atlassian");
+    const isWrite = WRITE_TOOL_VERBS.some((v) => t.name.toLowerCase().includes(v));
+    return isJira && !isWrite;
+  });
+  return (
+    jiraCandidates.find((t) => /get|fetch|read|view/i.test(t.name) && /issue|ticket/i.test(t.name)) ??
+    jiraCandidates.find((t) => /search|jql|find/i.test(t.name)) ??
+    jiraCandidates[0]
+  );
+}
+
+export function buildJiraToolInput(
+  tool: vscode.LanguageModelToolInformation,
+  issueKey: string
+): Record<string, unknown> {
+  const schema = (tool.inputSchema ?? {}) as { properties?: Record<string, unknown> };
+  const props = schema.properties && typeof schema.properties === "object" ? Object.keys(schema.properties) : [];
+  for (const preferred of ["issue_key", "issueKey", "key", "issueIdOrKey", "ticketKey", "id"]) {
+    if (props.includes(preferred)) {
+      return { [preferred]: issueKey };
+    }
+  }
+  if (props.includes("jql")) {
+    return { jql: `key = ${issueKey}` };
+  }
+  if (props.includes("query")) {
+    return { query: issueKey };
+  }
+  return props.length > 0 ? { [props[0]]: issueKey } : { issue_key: issueKey, key: issueKey };
+}
+
+export function findFortifyAuditTools(): vscode.LanguageModelToolInformation[] {
+  const rawTools = vscode.lm.tools ?? [];
+  return rawTools.filter((t) => {
+    const hay = `${t.name} ${t.description ?? ""}`.toLowerCase();
+    const isFortify = hay.includes("fortify") || hay.includes("sast") || hay.includes("fod");
+    const isWrite = WRITE_TOOL_VERBS.some((v) => t.name.toLowerCase().includes(v));
+    return isFortify && !isWrite;
+  });
+}
+
+function renderToolResultText(result: vscode.LanguageModelToolResult): string {
+  const chunks: string[] = [];
+  for (const part of result.content ?? []) {
+    if (part instanceof vscode.LanguageModelTextPart) {
+      chunks.push(part.value);
+    } else if (part && typeof part === "object" && "value" in part) {
+      const val = (part as { value?: unknown }).value;
+      chunks.push(typeof val === "string" ? val : JSON.stringify(val));
+    }
+  }
+  return chunks.join("\n").trim();
+}
+
+export async function invokeMcpToolSafe(
+  toolName: string,
+  input: Record<string, unknown>,
+  toolInvocationToken: vscode.ChatParticipantToolToken | undefined,
+  token: vscode.CancellationToken,
+  timeoutMs = 15000
+): Promise<{ ok: boolean; text: string; error?: string }> {
+  try {
+    const callPromise = Promise.resolve(
+      vscode.lm.invokeTool(toolName, { input, toolInvocationToken }, token)
+    );
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      const t = setTimeout(() => reject(new Error(`MCP tool '${toolName}' timed out after ${timeoutMs}ms`)), timeoutMs);
+      token.onCancellationRequested(() => clearTimeout(t));
+    });
+    const res = await Promise.race([callPromise, timeoutPromise]);
+    const text = renderToolResultText(res);
+    return { ok: true, text };
+  } catch (err) {
+    return {
+      ok: false,
+      text: "",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }

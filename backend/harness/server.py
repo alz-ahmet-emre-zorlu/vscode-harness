@@ -35,12 +35,14 @@ from .models import (
     GateReportRequest,
     HistoryImportRequest,
     HistoryImportResponse,
+    InstantiateBlueprintRequest,
     MemoryEntry,
     MemoryScope,
     NodeStatusUpdate,
     OverrideRequest,
     PaginatedExecutionsResponse,
     PipelineDefinition,
+    SaveBlueprintRequest,
     SteerRunRequest,
     TaskQueueItem,
     TaskQueueRequest,
@@ -51,7 +53,7 @@ from .models import (
     VerifyNodeRequest,
     VsCodeHeartbeatRequest,
 )
-from .pipelines import PipelineStore
+from .pipelines import PipelineStore, render_blueprint_run
 from .repo_discovery import (
     discover_dependencies_from_repos,
     discover_repo,
@@ -242,6 +244,62 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         if not pipeline_store.delete(pipeline_id):
             raise HTTPException(status_code=404, detail="Pipeline not found")
         return {"deleted": True}
+
+    @app.post("/api/pipelines/{pipeline_id}/instantiate", response_model=DagRun)
+    async def instantiate_blueprint(
+        pipeline_id: str, body: InstantiateBlueprintRequest | None = None
+    ) -> DagRun:
+        try:
+            pipeline = pipeline_store.get(pipeline_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        req = body or InstantiateBlueprintRequest()
+        create_req = render_blueprint_run(
+            pipeline=pipeline,
+            variables=req.variables,
+            initial_status=req.initial_status,
+            extra_goal=req.extra_goal,
+            ticket_key=req.ticket_key,
+        )
+        run = engine.create_run(create_req)
+        await emit_run(run)
+        return run
+
+    @app.post("/api/runs/{run_id}/save-blueprint", response_model=PipelineDefinition)
+    def save_run_as_blueprint(
+        run_id: str, body: SaveBlueprintRequest
+    ) -> PipelineDefinition:
+        try:
+            run = engine.get_run(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        repos = list(dict.fromkeys(n.repo for n in run.nodes if n.repo in manifest.repos))
+        nodes_tpl = [
+            {
+                "id": n.id,
+                "title": n.title,
+                "description": n.description,
+                "repo": n.repo,
+                "depends_on": list(n.depends_on),
+            }
+            for n in run.nodes
+        ]
+        return pipeline_store.create(
+            CreatePipelineRequest(
+                name=body.name.strip() or f"Blueprint: {run.goal[:36]}",
+                description=body.description.strip() or f"Saved from run {run.id}",
+                repos=repos,
+                default_goal=run.goal,
+                variables=body.variables,
+                nodes_template=nodes_tpl,
+                tags=sorted(set([*body.tags, "blueprint"])),
+                pinned=body.pinned,
+            )
+        )
+
+    @app.get("/api/metrics/scorecard")
+    def get_scorecard() -> dict[str, Any]:
+        return engine.compute_scorecard()
 
     @app.get("/api/executions", response_model=PaginatedExecutionsResponse)
     def list_executions(
@@ -856,6 +914,7 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         sonar_mcp_active = any(t.category == "sonar" for t in tools)
         fortify_mcp_active = any(t.category == "fortify" for t in tools)
         standards_mcp_active = any(t.category == "standards" for t in tools)
+        jira_mcp_active = any(t.category == "jira" for t in tools)
 
         skills_status: list[dict[str, Any]] = []
         has_local_copilot = False
@@ -905,7 +964,7 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
         return {
             "backend": {
                 "status": "ok",
-                "version": "0.3.0",
+                "version": "0.3.5",
                 "manifest_path": str(cfg.manifest_path),
                 "manifest_write_path": str(cfg.manifest_write_path or cfg.manifest_path),
                 "workspace_root": str(cfg.workspace_root),
@@ -926,6 +985,7 @@ def create_app(settings: HarnessSettings | None = None) -> FastAPI:
                 "sonar_mcp_active": sonar_mcp_active,
                 "fortify_mcp_active": fortify_mcp_active,
                 "standards_mcp_active": standards_mcp_active,
+                "jira_mcp_active": jira_mcp_active,
                 "fallback_mode": "VS Code Diagnostics + CLI",
             },
             "skills": skills_status,

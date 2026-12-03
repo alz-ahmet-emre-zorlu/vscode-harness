@@ -14,7 +14,9 @@ VS Code Chat panelinde (`Ctrl+Alt+I`) doğrudan kullanılır:
 | `@harness /init apply [seçim]` | Seçilen repo etiketlerini (`folderA=ui folderB=bff` gibi) `architecture.manifest.local.json` dosyasına kaydeder. | `@harness /init apply` |
 | `@harness /init dep scan` | Repolardaki `AGENTS.md`, `README.md`, `requirements.txt`, `pyproject.toml`, `package.json`, `pom.xml`, `application.yml` ve `.env.example` anahtarlarından dış bağımlılıkları (`db2`, `neo4j`, `postgres`, `redis`, `kafka` vb.) otomatik bulur. | `@harness /init dep scan` |
 | `@harness /init dep add <key> \| <Label> \| <repo> \| <açıklama>` | Kod içinde doğrudan görülmeyen dış bağımlılıkları (`as400-mcp -> db2` gibi) ve kontratlarını manifeste ekler. | `@harness /init dep add db2 \| IBM DB2 \| as400-mcp \| AS400 DB2 sorguları` |
-| `@harness /plan <görev>` | Görevi yalnızca `PLANNED` DAG olarak dönüştürür (başlatmaz); `🤝 Copilot Agent'a Handoff Yap` veya `📥 Harness FIFO Kuyruğuna At` butonlarını sunar. | `@harness /plan [repo:ui] Yeni grafik ekle` |
+| `@harness /plan <görev \| blueprint:<id> k=v>` | Görevi veya parametreli Factory Blueprint'i (`0 LLM plan token`) `PLANNED` DAG olarak dönüştürür; `🤝 Copilot Agent'a Handoff Yap` veya `📥 Harness FIFO Kuyruğuna At` butonlarını sunar. | `@harness /plan blueprint:full-stack-feature feature=Auth endpoint=/api/auth` |
+| `@harness /ticket <JIRA-KEY>` | Aktif `stdio` Jira MCP aracından ticket'ı read-only okur (hata/timeoutta güvenle skip eder) ve `PLANNED` DAG oluşturur. | `@harness /ticket LP-142` |
+| `@harness /audit [fortify]` | Aktif HTTP Fortify MCP araçları ve IDE Diagnostics üzerinden salt-okunur güvenlik/kalite denetim özeti çıkarır. | `@harness /audit fortify` |
 | `@harness /run <görev>` | Görevi önce `PLANNED` DAG'a çevirir; aktif iş yoksa otomatik başlatır, önceki oturum/iş devam ediyorsa Copilot Agent Handoff veya FIFO Kuyruk seçeneklerini sunar (`429` gelirse 10s bekleyip otomatik `PLANNED` + kuyruğa alır). | `@harness /run [repo:ui] ...` |
 | `@harness /steer <yönlendirme>` | Aktif veya hatalı (`FAILED`/`PAUSED`) koşuya canlı yönlendirme, ekran görüntüsü ve integrated browser referansı enjekte eder (aktif koşu varken düz `@harness <mesaj>` da otomatik steer eder). | `@harness /steer bunu da kontrol et` |
 | `@harness /queue [görev]` | Görevi FIFO kuyruğuna ekler (`@harness /queue` parametresiz mevcut kuyruğu listeler); aktif koşu bitince otomatik sıradan çalışır. | `@harness /queue [repo:bff] Testleri ekle` |
@@ -93,9 +95,9 @@ VS Code `Settings` (`Ctrl+,`) ekranından yapılandırılır:
 ## 4. Graph UI Görünümleri (`http://127.0.0.1:8765`)
 
 - **Görev Şablonları:** Üstteki `Repo` / `Group` / `Project` şablon butonları artık manifestteki (`manifest.project.taskTemplates`) şablonları yükler ve **Project** sekmesinden özelleştirilebilir (`{repo}`, `{group}` değişkenleri desteklenir).
-- **Üst Bar Görünümleri:** `Execution DAG` · `Architecture` (kontrat odaklı yerleşim: `db.*` bağımlılıkları bağlı oldukları reponun tam üstüne/altına koyu pill kenar etiketleriyle hizalanır) · `Pipelines` (arama, 📌 pinleme, Chat Export/JSON import) · `Executions` (All/Passed/Failed/Running filtre, 10–15/sayfa, on-demand log) · `Diagnostics` (Backend, Neo4j, Playwright, VS Code Extension model kaynağı, Active Skills + global fallback instruction algılama, Configured Repos, en altta aramalı/gruplu MCP Tools & Gate Fallbacks).
+- **Üst Bar Görünümleri:** `Execution DAG` · `Architecture` (kontrat odaklı yerleşim: `db.*` bağımlılıkları bağlı oldukları reponun tam üstüne/altına koyu pill kenar etiketleriyle hizalanır) · `Pipelines` (Factory Blueprint parametreleri + `Instantiate PLANNED`, arama, 📌 pinleme, Chat Export/JSON import) · `Executions` (All/Planned/Passed/Failed/Running filtre, 10–15/sayfa, on-demand log) · `Scorecard` (Model kıyaslama tablosu, first-pass % ve repo sağlık metrikleri) · `Diagnostics` (Backend, Neo4j, Playwright, VS Code Extension model kaynağı, Active Skills + global fallback, Jira/Fortify/Sonar/Standards MCP durumu, aramalı/gruplu MCP Tools).
 - **Çoklu Koşu Çubuğu:** Birden fazla paralel koşu aktifken üstte **`Active Parallel Runs`** butonları çıkar; tek tıkla koşular arasında geçiş yapılır.
-- **Sağ Çekmece Sekmeleri:** `Inspector` (cross-run kontrat uyarıları, gate bulguları, diff, on-demand log) · `False Positives` (Repo/Tool/Tip/URL filtreli read-only audit listesi) · `Memory` (`Scan Repos (AGENTS.md)` butonu dahil) · `Project` (Proje tipi, business açıklaması, taskTemplates, dış bağımlılık ekleme/tarama, repo bazlı `devUrl`, Sonar/Fortify aç-kapa + `Auto-Extract Info`).
+- **Sağ Çekmece Sekmeleri:** `Inspector` (Save Blueprint, cross-run kontrat uyarıları, gate bulguları, diff, on-demand log) · `False Positives` (Repo/Tool/Tip/URL filtreli read-only audit listesi) · `Memory` (`Scan Repos (AGENTS.md)` butonu dahil) · `Project` (Proje tipi, business açıklaması, taskTemplates, dış bağımlılık ekleme/tarama, repo bazlı `devUrl`, Sonar/Fortify aç-kapa + `Auto-Extract Info`).
 
 ---
 
@@ -106,8 +108,8 @@ VS Code `Settings` (`Ctrl+,`) ekranından yapılandırılır:
 - `POST /api/manifest/dependencies` · `DELETE /api/manifest/dependencies/{db_key}` · `POST /api/manifest/dependencies/discover` · `POST /api/manifest/contracts` · `DELETE /api/manifest/contracts/{idx}`
 - `POST /api/runs` · `GET /api/runs` · `GET /api/runs/{run_id}` · `GET /api/runs/{run_id}/next` · `GET /api/runs/{run_id}/nodes/{node_id}/logs`
 - `POST /api/runs/{run_id}/nodes/{node_id}/status` · `override` · `verify` · `gates` · `pause` · `resume` · `start` · `plan_hold` · `steer` · `GET /handoff` · `context/{node_id}`
-- `GET /api/executions` · `GET /api/reports/false-positives`
-- `GET/POST/DELETE /api/pipelines` · `POST /api/pipelines/{id}/pin`
+- `GET /api/executions` · `GET /api/metrics/scorecard` · `GET /api/reports/false-positives`
+- `GET/POST/DELETE /api/pipelines` · `POST /api/pipelines/{id}/pin` · `POST /api/pipelines/{id}/instantiate` · `POST /api/runs/{id}/save-blueprint`
 - `GET/POST/DELETE /api/memory` · `POST /api/memory/sync` · `POST /api/memory/bootstrap`
 - `POST /api/history/import` · `GET/POST/DELETE /api/tasks/queue` · `POST /api/tasks/queue/{id}/claim|complete` · `POST /api/browser/inspect`
 - `WS /ws` (`GRAPH_UPDATE`, `MEMORY_UPDATE`, `MANIFEST_UPDATE`, `TASK_REQUESTED`, `QUEUE_UPDATE`, `DIAGNOSTICS_UPDATE`)
@@ -131,5 +133,5 @@ npm run build
 cd ..\extension
 npm run compile
 npx --yes @vscode/vsce package
-code --install-extension .\vscode-harness-0.3.1.vsix --force
+code --install-extension .\vscode-harness-0.3.5.vsix --force
 ```

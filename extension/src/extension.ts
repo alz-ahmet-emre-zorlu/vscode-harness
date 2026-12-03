@@ -7,6 +7,13 @@ import {
   extractChatReferences,
   OrchestratorBridge,
 } from "./orchestratorBridge";
+import {
+  buildJiraToolInput,
+  collectWorkspaceDiagnostics,
+  findFortifyAuditTools,
+  findJiraIssueTool,
+  invokeMcpToolSafe,
+} from "./toolDiscovery";
 
 const activeRuns = new Map<string, { id: string; goal: string }>();
 let lastUiTaskNotificationId: string | null = null;
@@ -25,7 +32,7 @@ function getMaxConcurrent(): number {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
-  const extVersion = String(context.extension.packageJSON?.version ?? "0.3.1");
+  const extVersion = String(context.extension.packageJSON?.version ?? "0.3.5");
   const llm = new CopilotLlmClient(context.globalState);
   const makeBridge = () => new OrchestratorBridge(getBackendUrl(), llm, extVersion);
 
@@ -672,10 +679,127 @@ export function activate(context: vscode.ExtensionContext): void {
           return;
         }
 
+        if (command === "ticket") {
+          const keyMatch = prompt.match(/\b([A-Z][A-Z0-9]+-\d+)\b/);
+          const issueKey = keyMatch?.[1] ?? "";
+          let ticketBody = prompt;
+          let jiraNotice = "";
+
+          if (issueKey) {
+            const jiraTool = findJiraIssueTool();
+            if (!jiraTool) {
+              jiraNotice =
+                "⚠️ Jira MCP aracı (`vscode.lm.tools`) bulunamadı — güvenlik nedeniyle skip edildi; verilen metinden planlanıyor.";
+            } else {
+              stream.progress(`Jira MCP (${jiraTool.name}) üzerinden ${issueKey} okunuyor (read-only)...`);
+              const res = await invokeMcpToolSafe(
+                jiraTool.name,
+                buildJiraToolInput(jiraTool, issueKey),
+                request.toolInvocationToken,
+                token,
+                15000
+              );
+              if (res.ok && res.text) {
+                ticketBody = `Jira Ticket ${issueKey}:\n${res.text.slice(0, 8000)}${prompt ? `\n\nExtra notes: ${prompt}` : ""}`;
+              } else {
+                jiraNotice = `⚠️ Jira MCP (${jiraTool.name}) hata/timeout nedeniyle skip edildi: ${res.error ?? "boş yanıt"}.`;
+              }
+            }
+          }
+
+          if (!ticketBody && !refs.textNotes) {
+            stream.markdown(
+              `${jiraNotice ? `${jiraNotice}\n\n` : ""}Kullanım: \`@harness /ticket LP-142\` veya ticket açıklamasını doğrudan ekleyin: \`@harness /ticket LP-142 Özet...\``
+            );
+            return;
+          }
+
+          GraphPanel.createOrShow(context.extensionUri, getBackendUrl());
+          const combinedContext = [ticketBody, refs.textNotes].filter(Boolean).join("\n\n");
+          const planned = await bridge.planRun(
+            issueKey ? `[${issueKey}] ${prompt || "Implement Jira ticket"}` : prompt,
+            token,
+            request.model,
+            combinedContext,
+            refs.imageParts,
+            "PLANNED",
+            (w) => stream.progress(w),
+            issueKey
+          );
+          if (jiraNotice) {
+            stream.markdown(`${jiraNotice}\n\n`);
+          }
+          showPlannedOptions(
+            planned,
+            issueKey ? `Jira **${issueKey}** read-only alındı -> PLANNED.` : "Ticket metninden PLANNED oluşturuldu."
+          );
+          return;
+        }
+
+        if (command === "audit") {
+          const fortifyTools = findFortifyAuditTools();
+          const diags = collectWorkspaceDiagnostics();
+          const lines: string[] = [
+            "### Read-Only Security & Quality Audit",
+            `- Active HTTP Fortify MCP Tools: **${fortifyTools.length}** (${fortifyTools.map((t) => `\`${t.name}\``).join(", ") || "yok — IDE Diagnostics fallback"})`,
+            `- Current IDE Diagnostics: **${diags.length}** bulgu`,
+          ];
+          if (fortifyTools.length > 0) {
+            const firstTool = fortifyTools[0];
+            const schemaProps = Object.keys(
+              ((firstTool.inputSchema ?? {}) as { properties?: Record<string, unknown> }).properties ?? {}
+            );
+            if (schemaProps.length === 0) {
+              const res = await invokeMcpToolSafe(
+                firstTool.name,
+                {},
+                request.toolInvocationToken,
+                token,
+                12000
+              );
+              if (res.ok && res.text) {
+                lines.push(`\n**Fortify MCP (\`${firstTool.name}\`) Özeti:**\n\`\`\`\n${res.text.slice(0, 1800)}\n\`\`\``);
+              } else if (res.error) {
+                lines.push(`- ⚠️ Fortify MCP çağrısı atlandı: ${res.error}`);
+              }
+            }
+          }
+          if (diags.length > 0) {
+            lines.push(
+              "\n**Öne Çıkan IDE Diagnostics:**\n" +
+                diags
+                  .slice(0, 10)
+                  .map((d) => `- \`${d.file}:${d.line}\` [${d.severity}/${d.source}] ${d.message}`)
+                  .join("\n")
+            );
+          }
+          stream.markdown(lines.join("\n"));
+          return;
+        }
+
         if (!prompt && refs.labels.length === 0) {
           stream.markdown(
             "Provide a goal, e.g. `@harness /run Improve Angular dependency graph and verify in browser`."
           );
+          return;
+        }
+
+        if (command === "plan" && prompt.toLowerCase().startsWith("blueprint:")) {
+          const tokens = prompt.slice("blueprint:".length).trim().split(/\s+/).filter(Boolean);
+          const bpId = tokens[0] ?? "";
+          const vars: Record<string, string> = {};
+          const extraParts: string[] = [];
+          for (const tok of tokens.slice(1)) {
+            if (tok.includes("=")) {
+              const [k, v] = tok.split("=", 2);
+              if (k && v !== undefined) vars[k] = v;
+            } else {
+              extraParts.push(tok);
+            }
+          }
+          GraphPanel.createOrShow(context.extensionUri, getBackendUrl());
+          const bpRun = await bridge.instantiateBlueprint(bpId, vars, extraParts.join(" "));
+          showPlannedOptions(bpRun, `Blueprint \`${bpId}\` (0 planning token) -> PLANNED.`);
           return;
         }
 

@@ -3,28 +3,64 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
+from typing import Literal
 
-from .models import CreatePipelineRequest, PipelineDefinition
+from .models import CreatePipelineRequest, CreateRunRequest, DagNode, PipelineDefinition
 
 
 DEFAULT_PIPELINES = [
     PipelineDefinition(
         id="full-stack-feature",
         name="Full-Stack Feature (Core -> BFF -> UI)",
-        description="End-to-end feature across DB, Core Python, Spring BFF Swagger, and Angular UI + browser verification.",
+        description="End-to-end feature across Core Python, Spring BFF Swagger, and Angular UI + browser verification.",
         repos=["core", "bff", "ui"],
-        default_goal="Implement end-to-end feature across Core, BFF, and Angular UI and verify in browser",
-        tags=["full-stack", "e2e"],
+        default_goal="[project] Implement {feature} (endpoint {endpoint}) across Core, BFF Swagger, and Angular UI",
+        variables=["feature", "endpoint"],
+        nodes_template=[
+            {
+                "id": "n1",
+                "title": "Core: {feature} ({endpoint})",
+                "description": "Implement {feature} backend logic and {endpoint} schema + pytest.",
+                "repo": "core",
+                "depends_on": [],
+            },
+            {
+                "id": "n2",
+                "title": "BFF: Proxy & Swagger for {feature}",
+                "description": "Expose {endpoint} in Spring BFF Swagger/OpenAPI and run ./mvnw test.",
+                "repo": "bff",
+                "depends_on": ["n1"],
+            },
+            {
+                "id": "n3",
+                "title": "UI: Integrate {feature} & verify browser",
+                "description": "Wire Angular UI for {feature} ({endpoint}), run build/tests and verify browser.",
+                "repo": "ui",
+                "depends_on": ["n2"],
+            },
+        ],
+        tags=["full-stack", "blueprint"],
         pinned=True,
     ),
     PipelineDefinition(
         id="ui-polish-browser",
         name="UI Polish & Browser Loop",
-        description="Improve Angular UI screens, run build/tests, and verify routes with LDAP login in Playwright.",
+        description="Improve Angular UI routes, run build/tests, and verify with Playwright.",
         repos=["ui"],
-        default_goal="Polish Angular UI routes (/chat, /graph, /admin) and verify zero console/HTTP errors in browser",
-        tags=["ui", "angular", "browser"],
+        default_goal="[repo:ui] Polish {route}: {goal_detail} and verify zero console/HTTP errors",
+        variables=["route", "goal_detail"],
+        nodes_template=[
+            {
+                "id": "n1",
+                "title": "UI update on {route}",
+                "description": "Update {route} for: {goal_detail}. Verify build, tests, and Playwright check.",
+                "repo": "ui",
+                "depends_on": [],
+            }
+        ],
+        tags=["ui", "angular", "blueprint"],
         pinned=False,
     ),
     PipelineDefinition(
@@ -32,11 +68,77 @@ DEFAULT_PIPELINES = [
         name="Sonar & Fortify Security Audit",
         description="Resolve Sonar Major+ issues & Quality Gate, audit read-only Fortify findings, and re-verify regression.",
         repos=["core", "bff", "ui"],
-        default_goal="Audit and fix Sonar Major+ issues and review Fortify findings across changed files",
-        tags=["sonar", "fortify", "security"],
+        default_goal="Audit and fix Sonar Major+ issues and review Fortify findings ({scope_note})",
+        variables=["scope_note"],
+        nodes_template=[
+            {
+                "id": "n1",
+                "title": "Security audit & fix ({scope_note})",
+                "description": "Review Sonar/Fortify findings for {scope_note}, fix real issues, log false positives, and re-verify tests.",
+                "repo": "project",
+                "depends_on": [],
+            }
+        ],
+        tags=["sonar", "fortify", "blueprint"],
         pinned=False,
     ),
 ]
+
+
+def _fill_template(text: str, variables: dict[str, str]) -> str:
+    if not text or not variables:
+        return text
+
+    def replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        return variables.get(key, match.group(0))
+
+    return re.sub(r"\{([A-Za-z0-9_]+)\}", replace, text)
+
+
+def render_blueprint_run(
+    pipeline: PipelineDefinition,
+    variables: dict[str, str] | None = None,
+    initial_status: Literal["PLANNED", "RUNNING"] = "PLANNED",
+    extra_goal: str = "",
+    ticket_key: str = "",
+) -> CreateRunRequest:
+    """Instantiate a parameterized Blueprint/Pipeline directly into a CreateRunRequest without LLM tokens."""
+    vals = {k: str(v).strip() for k, v in (variables or {}).items() if str(v).strip()}
+    goal = _fill_template(pipeline.default_goal or pipeline.name, vals)
+    if extra_goal.strip():
+        goal = f"{goal}\n{extra_goal.strip()}"
+
+    nodes: list[DagNode] = []
+    if pipeline.nodes_template:
+        for idx, raw in enumerate(pipeline.nodes_template):
+            nid = str(raw.get("id") or f"n{idx + 1}")
+            title = _fill_template(str(raw.get("title") or f"Step {idx + 1}"), vals)
+            desc = _fill_template(str(raw.get("description") or goal), vals)
+            repo = str(raw.get("repo") or (pipeline.repos[0] if pipeline.repos else "project"))
+            deps = [str(d) for d in (raw.get("depends_on") or []) if d]
+            nodes.append(DagNode(id=nid, title=title, description=desc, repo=repo, depends_on=deps))
+    else:
+        target_repos = pipeline.repos or ["project"]
+        for idx, rkey in enumerate(target_repos):
+            nodes.append(
+                DagNode(
+                    id=f"n{idx + 1}",
+                    title=f"{pipeline.name}: {rkey}",
+                    description=goal,
+                    repo=rkey,
+                    depends_on=[] if idx == 0 else [f"n{idx}"],
+                )
+            )
+
+    return CreateRunRequest(
+        goal=goal,
+        pipeline_id=pipeline.id,
+        pipeline_name=pipeline.name,
+        ticket_key=ticket_key,
+        initial_status=initial_status,
+        nodes=nodes,
+    )
 
 
 class PipelineStore:
@@ -88,6 +190,8 @@ class PipelineStore:
             description=req.description,
             repos=req.repos,
             default_goal=req.default_goal,
+            variables=req.variables,
+            nodes_template=req.nodes_template,
             tags=req.tags,
             pinned=req.pinned,
         )

@@ -23,6 +23,7 @@ import type {
   PaginatedExecutionsResponse,
   PipelineDefinition,
   RepoToolConfig,
+  ScorecardReport,
   TaskQueueItem,
 } from "./types";
 
@@ -276,7 +277,7 @@ function computeDagPositions(nodes: DagNode[]): Record<string, { x: number; y: n
 
 export function App() {
   const apiBase = useMemo(() => resolveApiBase(), []);
-  const [layer, setLayer] = useState<"execution" | "architecture" | "pipelines" | "executions" | "diagnostics">("execution");
+  const [layer, setLayer] = useState<"execution" | "architecture" | "pipelines" | "executions" | "scorecard" | "diagnostics">("execution");
   const [drawerTab, setDrawerTab] = useState<"inspector" | "fp" | "memory" | "project">("inspector");
   const [manifest, setManifest] = useState<Manifest | null>(null);
   const [runs, setRuns] = useState<DagRun[]>([]);
@@ -298,8 +299,11 @@ export function App() {
   const [pipelineSearch, setPipelineSearch] = useState("");
   const [newPipeName, setNewPipeName] = useState("");
   const [newPipeGoal, setNewPipeGoal] = useState("");
+  const [blueprintVars, setBlueprintVars] = useState<Record<string, Record<string, string>>>({});
+  const [saveBpName, setSaveBpName] = useState("");
   const [chatImportText, setChatImportText] = useState("");
   const [importNotice, setImportNotice] = useState("");
+  const [scorecard, setScorecard] = useState<ScorecardReport | null>(null);
 
   const [executions, setExecutions] = useState<PaginatedExecutionsResponse>({
     items: [],
@@ -352,7 +356,7 @@ export function App() {
   const [depDesc, setDepDesc] = useState("");
   const [depNotice, setDepNotice] = useState("");
 
-  const [toolFilterCat, setToolFilterCat] = useState<"all" | "sonar" | "fortify" | "standards" | "other">("all");
+  const [toolFilterCat, setToolFilterCat] = useState<"all" | "sonar" | "fortify" | "standards" | "jira" | "other">("all");
   const [toolSearch, setToolSearch] = useState("");
 
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
@@ -450,6 +454,11 @@ export function App() {
     if (res.ok) setTaskQueue(await res.json());
   }, [apiBase]);
 
+  const fetchScorecard = useCallback(async () => {
+    const res = await fetch(`${apiBase}/api/metrics/scorecard`);
+    if (res.ok) setScorecard(await res.json());
+  }, [apiBase]);
+
   useEffect(() => {
     (async () => {
       try {
@@ -517,7 +526,8 @@ export function App() {
 
   useEffect(() => {
     fetchExecutions().catch(() => {});
-  }, [fetchExecutions, runs]);
+    fetchScorecard().catch(() => {});
+  }, [fetchExecutions, fetchScorecard, runs]);
 
   useEffect(() => {
     fetchMemories(memoryScope).catch(() => {});
@@ -661,6 +671,40 @@ export function App() {
       await navigator.clipboard?.writeText(data.prompt ?? "").catch(() => {});
       setTaskNotice(`Copied Copilot Agent Handoff prompt (${runId})`);
       setTimeout(() => setTaskNotice(""), 4000);
+    }
+  }
+
+  async function instantiateBlueprint(pipelineId: string) {
+    const vars = blueprintVars[pipelineId] ?? {};
+    const res = await fetch(`${apiBase}/api/pipelines/${encodeURIComponent(pipelineId)}/instantiate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ variables: vars, initial_status: "PLANNED" }),
+    });
+    if (res.ok) {
+      const created: DagRun = await res.json();
+      setRuns((prev) => [created, ...prev]);
+      setSelectedRunId(created.id);
+      setLayer("execution");
+      setTaskNotice(`Blueprint instantiated -> PLANNED (${created.id})`);
+      setTimeout(() => setTaskNotice(""), 3500);
+    }
+  }
+
+  async function saveActiveRunAsBlueprint() {
+    if (!activeRun) return;
+    const res = await fetch(`${apiBase}/api/runs/${activeRun.id}/save-blueprint`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: saveBpName.trim() || `Blueprint: ${activeRun.goal.slice(0, 32)}`,
+      }),
+    });
+    if (res.ok) {
+      setSaveBpName("");
+      fetchPipelines(pipelineSearch).catch(() => {});
+      setTaskNotice("Saved run as Factory Blueprint");
+      setTimeout(() => setTaskNotice(""), 3000);
     }
   }
 
@@ -1108,6 +1152,15 @@ export function App() {
             Executions ({executions.total})
           </button>
           <button
+            className={layer === "scorecard" ? "active" : ""}
+            onClick={() => {
+              setLayer("scorecard");
+              fetchScorecard().catch(() => {});
+            }}
+          >
+            Scorecard
+          </button>
+          <button
             className={layer === "diagnostics" ? "active" : ""}
             onClick={() => {
               setLayer("diagnostics");
@@ -1295,12 +1348,48 @@ export function App() {
                     </div>
                     <strong>{p.name}</strong>
                     <span className="node-sub">{p.description || p.default_goal}</span>
-                    <div className="row">
-                      {p.tags.map((t) => (
-                        <span key={t} className="pill">
-                          {t}
-                        </span>
-                      ))}
+                    {p.variables && p.variables.length > 0 && (
+                      <div
+                        className="col"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {p.variables.map((v) => (
+                          <input
+                            key={v}
+                            placeholder={`{${v}}`}
+                            value={blueprintVars[p.id]?.[v] ?? ""}
+                            onChange={(e) =>
+                              setBlueprintVars((prev) => ({
+                                ...prev,
+                                [p.id]: { ...(prev[p.id] ?? {}), [v]: e.target.value },
+                              }))
+                            }
+                          />
+                        ))}
+                      </div>
+                    )}
+                    <div className="row" style={{ justifyContent: "space-between" }}>
+                      <div className="row">
+                        {p.nodes_template && p.nodes_template.length > 0 && (
+                          <span className="pill ok">
+                            Blueprint ({p.nodes_template.length} steps)
+                          </span>
+                        )}
+                        {p.tags.map((t) => (
+                          <span key={t} className="pill">
+                            {t}
+                          </span>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          instantiateBlueprint(p.id);
+                        }}
+                      >
+                        Instantiate PLANNED
+                      </button>
                     </div>
                   </div>
                 ))}
@@ -1433,6 +1522,146 @@ export function App() {
                   )}
                 </tbody>
               </table>
+            </div>
+          ) : layer === "scorecard" ? (
+            <div className="pane-scroll">
+              <div className="row" style={{ justifyContent: "space-between" }}>
+                <strong>Software Factory Scorecard &amp; Model Comparison</strong>
+                <button onClick={() => fetchScorecard()}>Refresh Scorecard</button>
+              </div>
+              {scorecard ? (
+                <>
+                  <div className="grid-cards">
+                    <div className="card col">
+                      <span className="node-meta">Run Pass Rate</span>
+                      <strong>{scorecard.summary.pass_rate_pct}%</strong>
+                      <span className="node-sub">
+                        {scorecard.summary.completed} completed · {scorecard.summary.failed} failed ·{" "}
+                        {scorecard.summary.planned} planned
+                      </span>
+                    </div>
+                    <div className="card col">
+                      <span className="node-meta">First-Pass Nodes (0-Retry)</span>
+                      <strong>{scorecard.summary.first_pass_node_rate_pct}%</strong>
+                      <span className="node-sub">
+                        Total retries: {scorecard.summary.total_retries} · Avg duration:{" "}
+                        {scorecard.summary.avg_duration_sec}s
+                      </span>
+                    </div>
+                    <div className="card col">
+                      <span className="node-meta">Total Token Usage</span>
+                      <strong>
+                        {(
+                          scorecard.summary.total_input_tokens + scorecard.summary.total_output_tokens
+                        ).toLocaleString()}
+                      </strong>
+                      <span className="node-sub">
+                        In: {scorecard.summary.total_input_tokens.toLocaleString()} · Out:{" "}
+                        {scorecard.summary.total_output_tokens.toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="card col">
+                      <span className="node-meta">Security &amp; Quality Gates</span>
+                      <strong>
+                        {scorecard.summary.gates_fixed} FIXED / {scorecard.summary.gates_open} OPEN
+                      </strong>
+                      <span className="node-sub">
+                        False positives logged: {scorecard.summary.gates_false_positive}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="card col">
+                    <h4 className="section-title">Model Performance Comparison</h4>
+                    <table className="exec-table">
+                      <thead>
+                        <tr>
+                          <th>Model</th>
+                          <th>Nodes</th>
+                          <th>Done / Fail</th>
+                          <th>First-Pass %</th>
+                          <th>Avg Retries</th>
+                          <th>Tokens</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {scorecard.by_model.length === 0 ? (
+                          <tr>
+                            <td colSpan={6}>No model metrics recorded yet.</td>
+                          </tr>
+                        ) : (
+                          scorecard.by_model.map((m) => (
+                            <tr key={m.model}>
+                              <td>
+                                <strong>{m.model}</strong>
+                              </td>
+                              <td>{m.nodes_total}</td>
+                              <td>
+                                {m.nodes_done} / {m.nodes_failed}
+                              </td>
+                              <td>{m.first_pass_rate_pct}%</td>
+                              <td>{m.avg_retries}</td>
+                              <td>{m.total_tokens.toLocaleString()}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="card col">
+                    <h4 className="section-title">Per-Repository Reliability &amp; Gates</h4>
+                    <table className="exec-table">
+                      <thead>
+                        <tr>
+                          <th>Repo</th>
+                          <th>Nodes</th>
+                          <th>Pass %</th>
+                          <th>Avg Retries</th>
+                          <th>Gates (Open/Fixed/FP)</th>
+                          <th>Tokens</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {scorecard.by_repo.length === 0 ? (
+                          <tr>
+                            <td colSpan={6}>No repo executions yet.</td>
+                          </tr>
+                        ) : (
+                          scorecard.by_repo.map((r) => (
+                            <tr key={r.repo}>
+                              <td>
+                                <strong>{r.repo}</strong>
+                              </td>
+                              <td>{r.nodes_total}</td>
+                              <td>{r.pass_rate_pct}%</td>
+                              <td>{r.avg_retries}</td>
+                              <td>
+                                {r.gates_open} / {r.gates_fixed} / {r.gates_fp}
+                              </td>
+                              <td>{r.total_tokens.toLocaleString()}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {scorecard.top_errors.length > 0 && (
+                    <div className="card col">
+                      <h4 className="section-title">Top Recurring Errors</h4>
+                      {scorecard.top_errors.map((err, idx) => (
+                        <div key={idx} className="row" style={{ justifyContent: "space-between" }}>
+                          <span className="node-sub">{err.message}</span>
+                          <span className="badge OPEN">{err.count}x</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="card">Loading scorecard metrics...</div>
+              )}
             </div>
           ) : layer === "diagnostics" ? (
             <div className="pane-scroll">
@@ -1571,26 +1800,32 @@ export function App() {
                         Standards MCP:{" "}
                         {diagnostics.gates_summary.standards_mcp_active ? "ACTIVE" : "FALLBACK"}
                       </span>
+                      <span
+                        className={`pill ${
+                          diagnostics.gates_summary.jira_mcp_active ? "ok" : "warn"
+                        }`}
+                      >
+                        Jira MCP:{" "}
+                        {diagnostics.gates_summary.jira_mcp_active ? "ACTIVE (RO)" : "SKIPPED"}
+                      </span>
                       <span className="pill">
                         Fallback: {diagnostics.gates_summary.fallback_mode}
                       </span>
                     </div>
                     {diagnostics.vscode.heartbeat?.discovered_tools?.length ? (() => {
                       const allTools = diagnostics.vscode.heartbeat.discovered_tools;
+                      const knownCats = ["sonar", "fortify", "standards", "jira"];
                       const counts: Record<string, number> = {
                         all: allTools.length,
                         sonar: allTools.filter((t) => t.category === "sonar").length,
                         fortify: allTools.filter((t) => t.category === "fortify").length,
                         standards: allTools.filter((t) => t.category === "standards").length,
-                        other: allTools.filter(
-                          (t) => !["sonar", "fortify", "standards"].includes(t.category)
-                        ).length,
+                        jira: allTools.filter((t) => t.category === "jira").length,
+                        other: allTools.filter((t) => !knownCats.includes(t.category)).length,
                       };
                       const needle = toolSearch.trim().toLowerCase();
                       const filtered = allTools.filter((t) => {
-                        const cat = ["sonar", "fortify", "standards"].includes(t.category)
-                          ? t.category
-                          : "other";
+                        const cat = knownCats.includes(t.category) ? t.category : "other";
                         if (toolFilterCat !== "all" && cat !== toolFilterCat) return false;
                         if (!needle) return true;
                         return (
@@ -1598,17 +1833,18 @@ export function App() {
                           t.description.toLowerCase().includes(needle)
                         );
                       });
-                      const groups: Array<"sonar" | "fortify" | "standards" | "other"> = [
+                      const groups: Array<"sonar" | "fortify" | "standards" | "jira" | "other"> = [
                         "sonar",
                         "fortify",
                         "standards",
+                        "jira",
                         "other",
                       ];
                       return (
                         <div className="col">
                           <div className="row" style={{ justifyContent: "space-between" }}>
                             <div className="row">
-                              {(["all", "sonar", "fortify", "standards", "other"] as const).map(
+                              {(["all", "sonar", "fortify", "standards", "jira", "other"] as const).map(
                                 (cat) => (
                                   <button
                                     key={cat}
@@ -1634,7 +1870,7 @@ export function App() {
                             groups.map((grp) => {
                               const items = filtered.filter((t) =>
                                 grp === "other"
-                                  ? !["sonar", "fortify", "standards"].includes(t.category)
+                                  ? !knownCats.includes(t.category)
                                   : t.category === grp
                               );
                               if (items.length === 0) return null;
@@ -1698,6 +1934,28 @@ export function App() {
         </div>
 
         <aside className="drawer">
+          {drawerTab === "inspector" && activeRun && (
+            <div className="card col">
+              <div className="row" style={{ justifyContent: "space-between" }}>
+                <span className="node-sub">
+                  Run: <strong>{activeRun.id}</strong>
+                  {activeRun.ticket_key ? ` · Ticket: ${activeRun.ticket_key}` : ""}
+                </span>
+              </div>
+              <div className="row">
+                <input
+                  style={{ flex: 1 }}
+                  placeholder="Blueprint name..."
+                  value={saveBpName}
+                  onChange={(e) => setSaveBpName(e.target.value)}
+                />
+                <button type="button" onClick={saveActiveRunAsBlueprint}>
+                  Save Blueprint
+                </button>
+              </div>
+            </div>
+          )}
+
           {drawerTab === "inspector" &&
             activeRun?.warnings &&
             activeRun.warnings.length > 0 && (

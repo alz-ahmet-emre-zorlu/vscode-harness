@@ -48,6 +48,10 @@ Kurumsal ortamlarda birden fazla repodan (**ör. Angular 22 UI, Java 25 / Spring
    - Node yürütmesi JSON string kaçış kırılganlığını önlemek için `<<<SUMMARY>>>` / `<<<FILE path="...">>>` / `<<<META_JSON>>>` blok protokolünü kullanır ve fallback'te JSON string/fence onarımını uygular.
    - `maxConcurrentRequests` (`1` veya `2`) dolu olduğunda yeni görevler `POST /api/tasks/queue` ile FIFO kuyruğuna alınır (`@harness /queue` veya otomatik) ve aktif koşu bitince sıradan yürütülür.
    - Yeni görevler önce `PLANNED` (`initial_status="PLANNED"`) DAG olarak oluşturulur: aktif iş yoksa otomatik başlar (`POST /api/runs/{id}/start`); aktif iş varsa Copilot Agent Handoff (`GET /api/runs/{id}/handoff`) veya Harness FIFO Kuyruğu seçeneği sunulur. İşçi yürütme ayrı bir `vscodeHarness.workerModelId` (`gpt-6 luna` vb.) kullanabilir ve `429` limitinde hata yerine 10 saniyelik akıllı bekleme sonrası `PLANNED` + FIFO kuyruğa park edilir.
+12. **Software Factory Katmanı (`Scorecard`, `Blueprints`, Read-Only `Jira`/`Fortify` MCP):**
+   - `GET /api/metrics/scorecard` `.harness/runs/*.json` verilerinden model (`model_id`, `planner_model`), repo ve gate bazlı first-pass oranları ile token metriklerini üretir.
+   - `PipelineStore` parametreli hazır DAG Blueprint'lerini (`variables`, `nodes_template`, `POST /api/pipelines/{id}/instantiate`, `POST /api/runs/{id}/save-blueprint`) destekler (`0` LLM plan token).
+   - `toolDiscovery.ts` `jira` ve `fortify` kategorilerini sınıflandırır; `invokeMcpToolSafe` timeout + try/catch korumasıyla `stdio` Python Jira `.exe` hatalarında akışı kırmadan skip eder ve her zaman read-only çalışır.
 
 ---
 

@@ -364,6 +364,7 @@ class DagNode(BaseModel):
     token_usage: dict[str, int] = Field(default_factory=lambda: {"input": 0, "output": 0})
     manual_prompt: str | None = None
     contract_touched: bool = False
+    model_id: str = ""
 
     @model_validator(mode="before")
     @classmethod
@@ -421,6 +422,8 @@ class DagRun(BaseModel):
     goal: str
     pipeline_id: str | None = None
     pipeline_name: str = ""
+    planner_model: str = ""
+    ticket_key: str = ""
     allowed_repos: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     steering_notes: list[str] = Field(default_factory=list)
@@ -453,6 +456,8 @@ class CreateRunRequest(BaseModel):
     goal: str
     pipeline_id: str | None = None
     pipeline_name: str = ""
+    planner_model: str = ""
+    ticket_key: str = ""
     allowed_repos: list[str] = Field(default_factory=list)
     initial_status: Literal["PLANNED", "RUNNING"] = "RUNNING"
     nodes: list[DagNode] = Field(default_factory=list)
@@ -466,6 +471,8 @@ class CreateRunRequest(BaseModel):
         out = dict(data)
         out["goal"] = _as_str(out.get("goal"), "Autonomous task")
         out["pipeline_name"] = _as_str(out.get("pipeline_name"))
+        out["planner_model"] = _as_str(out.get("planner_model"))
+        out["ticket_key"] = _as_str(out.get("ticket_key"))
         out["allowed_repos"] = _as_str_list(out.get("allowed_repos"))
         raw_nodes = out.get("nodes")
         if raw_nodes is None:
@@ -495,6 +502,7 @@ class NodeStatusUpdate(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     error: str | None = None
+    model_id: str | None = None
 
 
 class OverrideRequest(BaseModel):
@@ -635,6 +643,8 @@ class PipelineDefinition(BaseModel):
     description: str = ""
     repos: list[str] = Field(default_factory=list)
     default_goal: str = ""
+    variables: list[str] = Field(default_factory=list)
+    nodes_template: list[dict[str, Any]] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     pinned: bool = False
     created_at: str = Field(default_factory=utc_now_iso)
@@ -645,6 +655,8 @@ class CreatePipelineRequest(BaseModel):
     description: str = ""
     repos: list[str] = Field(default_factory=list)
     default_goal: str = ""
+    variables: list[str] = Field(default_factory=list)
+    nodes_template: list[dict[str, Any]] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     pinned: bool = False
 
@@ -658,9 +670,29 @@ class CreatePipelineRequest(BaseModel):
         out["description"] = _as_str(out.get("description"))
         out["default_goal"] = _as_str(out.get("default_goal") or out.get("goal"))
         out["repos"] = _as_str_list(out.get("repos"))
+        out["variables"] = _as_str_list(out.get("variables"))
+        raw_tpl = out.get("nodes_template")
+        out["nodes_template"] = (
+            [n for n in raw_tpl if isinstance(n, dict)] if isinstance(raw_tpl, list) else []
+        )
         out["tags"] = _as_str_list(out.get("tags"))
         out["pinned"] = bool(out.get("pinned", False))
         return out
+
+
+class InstantiateBlueprintRequest(BaseModel):
+    variables: dict[str, str] = Field(default_factory=dict)
+    initial_status: Literal["PLANNED", "RUNNING"] = "PLANNED"
+    extra_goal: str = ""
+    ticket_key: str = ""
+
+
+class SaveBlueprintRequest(BaseModel):
+    name: str
+    description: str = ""
+    variables: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    pinned: bool = False
 
 
 class ExecutionSummary(BaseModel):

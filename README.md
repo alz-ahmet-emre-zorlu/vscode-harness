@@ -13,7 +13,8 @@
 - **`PLANNED` Yaşam Döngüsü, Copilot Agent Handoff, Canlı Steering & FIFO Kuyruk:** Yeni görevler önce `PLANNED` DAG olarak oluşturulur; aktif iş yoksa otomatik başlar, çalışan iş varsa **Copilot Agent'a Handoff** (`@harness /plan` veya butonlar) ya da **FIFO Kuyruk** seçilir. Aktif koşuya `@harness /steer` (veya düz mesaj) ile ekran görüntüsü (`LanguageModelDataPart.image`) ve integrated browser bağlamıyla anlık yönlendirme yapılır; `<<<SUMMARY>>>`/`<<<FILE>>>`/`<<<META_JSON>>>` blok protokolü JSON kaçış hatalarını önler ve `429` limitinde hata yerine 10 saniyelik akıllı bekleme sonrası `PLANNED` + kuyruğa alınır.
 - **Akıllı Hafıza Yönetimi (Neo4j 5.26 + Offline JSON Auto-Flush):** Hafıza `project` ve repo anahtarlarına göre izole edilir. `@harness /absorb project` (veya UI **Scan Repos**) tüm repoların `AGENTS.md`/dokümanlarını tek tıkla Neo4j'e yazar; node bitişlerinde otomatik hafıza çıkarılır ve Neo4j kapalıyken `.harness/memory.json`'a yazılan kayıtlar Neo4j açıldığında otomatik senkronize edilir.
 - **Dinamik MCP Keşfi & Güvenlik Kapıları (Sonar / Fortify):** Çalışma anında `vscode.lm.tools` üzerinden aktif MCP'ler bulunur (fallback: `vscode.languages.getDiagnostics()` + CLI). Sonar Major+ / Quality Gate bulguları çözülüp regresyon doğrulaması tekrarlanır; read-only Fortify ve Sonar false-positive'leri gerekçe ve URL ile **False Positives** raporuna kaydedilir. Repo bazlı `enabled` ve `changed_files_only` kapsamı ile büyük legacy yığınlarına takılmaz.
-- **Git Bağımsız Pipelines, Sayfalı Executions, Özelleştirilebilir Şablonlar & Okunabilir Architecture:** Arama/pinleme destekli Pipelines, filtreli/sayfalı Executions (on-demand loglar), aramalı/gruplu Diagnostics, config'den düzenlenebilir `taskTemplates`, kontrat odaklı Architecture yerleşimi ve `@harness /absorb` komutu.
+- **Git Bağımsız Pipelines, Parametreli Blueprint'ler, Scorecard, Executions & Architecture:** Değişkenli hazır DAG şablonları (`Instantiate PLANNED` — `0` LLM planlama token'ı), model/repo kıyaslamalı **Scorecard** paneli, filtreli/sayfalı Executions, aramalı/gruplu Diagnostics, config'den düzenlenebilir `taskTemplates`, kontrat odaklı Architecture yerleşimi ve `@harness /absorb` komutu.
+- **Read-Only Jira (`stdio`) + Fortify (`http`) MCP Intake & Denetim:** `@harness /ticket <JIRA-KEY>` aktif Python/stdio Jira MCP üzerinden bileti read-only okuyup `PLANNED` DAG kurar (MCP kapalı/hatalıysa akışı kırmadan güvenle skip eder); `@harness /audit fortify` ise HTTP Fortify MCP + IDE Diagnostics özetini çıkarır.
 
 Detaylı komut listesi için [COMMANDS.md](./COMMANDS.md), mimari kararlar için [AGENTS.md](./AGENTS.md) dosyalarına bakın.
 
@@ -114,7 +115,7 @@ npm run compile
 ```powershell
 cd C:\Projects\vscode-harness\extension
 npx --yes @vscode/vsce package
-code --install-extension .\vscode-harness-0.3.1.vsix --force
+code --install-extension .\vscode-harness-0.3.5.vsix --force
 ```
 
 VS Code içinden `Ctrl+Shift+P` → **`Developer: Reload Window`** çalıştırın.
@@ -148,7 +149,8 @@ Repolarınızı (`ui`, `bff`, `core` veya kendi repo adlarınız) tek VS Code pe
 - Repo keşfi & seçimi: `@harness /init` → `@harness /init apply` (veya tek üst klasörden `@harness /init apply folderA=ui folderB=bff`)
 - Dış bağımlılık keşfi: `@harness /init dep scan` veya `@harness /init dep add db2 | IBM DB2 | as400-mcp | AS400 sorguları`
 - `AGENTS.md` / proje hafızası yükleme: `@harness /absorb project` (veya sohbet özeti/JSON için `@harness /absorb`)
-- Sadece plan üretme (`PLANNED` -> Handoff veya Kuyruk): `@harness /plan [repo:ui] ...`
+- Sadece plan üretme (`PLANNED` -> Handoff veya Kuyruk): `@harness /plan [repo:ui] ...` veya `@harness /plan blueprint:full-stack-feature feature=Auth endpoint=/api/auth`
+- Jira bileti & güvenlik denetimi (read-only MCP): `@harness /ticket LP-142` · `@harness /audit fortify`
 - Tek repo / grup / proje görevi: `@harness /run [repo:ui] ...` veya `@harness /run [group:core+bff] ...`
 - Canlı yönlendirme (ekran görüntüsü / browser ile) & kuyruk: `@harness /steer ...` · `@harness /queue ...`
 - Canlı UI & Diagnostics: `Ctrl+Shift+P` → **`Harness: Open Live Execution Graph`** / **`Harness: Select Model`** / **`Harness: Select Worker Model`** veya **`http://127.0.0.1:8765`**

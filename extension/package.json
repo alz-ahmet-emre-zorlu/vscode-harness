@@ -2,7 +2,7 @@
   "name": "vscode-harness",
   "displayName": "VS Code Autonomous Harness",
   "description": "Autonomous multi-repo DAG orchestrator with Copilot LM bridge, dynamic MCP/security gates, scoped memory, and live React Flow execution graph.",
-  "version": "0.3.1",
+  "version": "0.3.5",
   "publisher": "ahmet-emre-zorlu",
   "author": {
     "name": "Ahmet Emre Zorlu"
@@ -71,7 +71,15 @@
           },
           {
             "name": "plan",
-            "description": "Convert a goal into a PLANNED DAG without starting execution immediately"
+            "description": "Convert a goal or blueprint:<id> into a PLANNED DAG without starting execution immediately"
+          },
+          {
+            "name": "ticket",
+            "description": "Fetch a Jira ticket (read-only via Jira MCP, safe skip if unavailable) into a PLANNED DAG"
+          },
+          {
+            "name": "audit",
+            "description": "Run a read-only Fortify/Sonar security audit via active MCP tools & IDE diagnostics"
           },
           {
             "name": "run",

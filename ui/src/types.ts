@@ -75,6 +75,7 @@ export interface DagNode {
   token_usage: { input: number; output: number };
   manual_prompt?: string | null;
   contract_touched: boolean;
+  model_id?: string;
 }
 
 export interface DagEdge {
@@ -89,6 +90,8 @@ export interface DagRun {
   goal: string;
   pipeline_id?: string | null;
   pipeline_name?: string;
+  planner_model?: string;
+  ticket_key?: string;
   allowed_repos?: string[];
   warnings?: string[];
   steering_notes?: string[];
@@ -134,9 +137,54 @@ export interface PipelineDefinition {
   description: string;
   repos: string[];
   default_goal: string;
+  variables?: string[];
+  nodes_template?: Array<Record<string, unknown>>;
   tags: string[];
   pinned: boolean;
   created_at: string;
+}
+
+export interface ScorecardReport {
+  summary: {
+    total_runs: number;
+    completed: number;
+    failed: number;
+    running: number;
+    planned: number;
+    paused: number;
+    pass_rate_pct: number;
+    first_pass_node_rate_pct: number;
+    total_input_tokens: number;
+    total_output_tokens: number;
+    total_retries: number;
+    avg_duration_sec: number;
+    gates_fixed: number;
+    gates_open: number;
+    gates_false_positive: number;
+  };
+  by_model: Array<{
+    model: string;
+    nodes_total: number;
+    nodes_done: number;
+    nodes_failed: number;
+    pass_rate_pct: number;
+    first_pass_rate_pct: number;
+    avg_retries: number;
+    total_tokens: number;
+  }>;
+  by_repo: Array<{
+    repo: string;
+    nodes_total: number;
+    nodes_done: number;
+    nodes_failed: number;
+    pass_rate_pct: number;
+    avg_retries: number;
+    total_tokens: number;
+    gates_open: number;
+    gates_fixed: number;
+    gates_fp: number;
+  }>;
+  top_errors: Array<{ message: string; count: number }>;
 }
 
 export interface ExecutionSummary {
@@ -246,6 +294,7 @@ export interface DiagnosticsReport {
     sonar_mcp_active: boolean;
     fortify_mcp_active: boolean;
     standards_mcp_active: boolean;
+    jira_mcp_active?: boolean;
     fallback_mode: string;
   };
   skills: Array<{ scope: string; path: string; exists: boolean }>;

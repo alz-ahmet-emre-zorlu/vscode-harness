@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import math
 import re
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from .models import (
     BrowserCheckResult,
@@ -120,6 +122,8 @@ class DagEngine:
             goal=req.goal,
             pipeline_id=req.pipeline_id,
             pipeline_name=req.pipeline_name,
+            planner_model=req.planner_model,
+            ticket_key=req.ticket_key,
             allowed_repos=allowed,
             warnings=warnings,
             status=req.initial_status,
@@ -287,6 +291,8 @@ class DagEngine:
 
         node.token_usage["input"] += max(0, update.input_tokens)
         node.token_usage["output"] += max(0, update.output_tokens)
+        if update.model_id:
+            node.model_id = update.model_id
 
         if node.status == NodeStatus.DONE and node.contract_touched:
             self.propagate_contract_invalidation(run, node.repo, source_node_id=node.id)
@@ -641,3 +647,183 @@ class DagEngine:
             run.status = "FAILED"
         else:
             run.status = "PAUSED"
+
+    def compute_scorecard(self) -> dict[str, Any]:
+        """Compute Software Factory KPIs across runs, models, repos, and recurring errors."""
+        runs = self.list_runs()
+        status_counts = {"COMPLETED": 0, "FAILED": 0, "RUNNING": 0, "PLANNED": 0, "PAUSED": 0}
+        total_in = 0
+        total_out = 0
+        total_retries = 0
+        durations: list[float] = []
+        gates_fixed = 0
+        gates_open = 0
+        gates_fp = 0
+        finished_nodes = 0
+        first_pass_nodes = 0
+
+        by_model: dict[str, dict[str, Any]] = {}
+        by_repo: dict[str, dict[str, Any]] = {}
+        error_counts: dict[str, int] = {}
+
+        for run in runs:
+            if run.status in status_counts:
+                status_counts[run.status] += 1
+            if run.status in ("COMPLETED", "FAILED"):
+                try:
+                    t0 = datetime.fromisoformat(run.created_at)
+                    t1 = datetime.fromisoformat(run.updated_at)
+                    sec = max(0.0, (t1 - t0).total_seconds())
+                    durations.append(sec)
+                except Exception:
+                    pass
+
+            for node in run.nodes:
+                in_tok = int(node.token_usage.get("input", 0))
+                out_tok = int(node.token_usage.get("output", 0))
+                total_in += in_tok
+                total_out += out_tok
+                total_retries += node.retries
+
+                is_done = node.status == NodeStatus.DONE
+                is_failed = node.status == NodeStatus.FAILED
+                if is_done or is_failed:
+                    finished_nodes += 1
+                    if is_done and node.retries == 0:
+                        first_pass_nodes += 1
+
+                model_key = node.model_id or run.planner_model or "untracked"
+                m_bucket = by_model.setdefault(
+                    model_key,
+                    {
+                        "model": model_key,
+                        "nodes_total": 0,
+                        "nodes_done": 0,
+                        "nodes_failed": 0,
+                        "first_pass": 0,
+                        "retries_sum": 0,
+                        "total_tokens": 0,
+                    },
+                )
+                m_bucket["nodes_total"] += 1
+                m_bucket["nodes_done"] += 1 if is_done else 0
+                m_bucket["nodes_failed"] += 1 if is_failed else 0
+                m_bucket["first_pass"] += 1 if (is_done and node.retries == 0) else 0
+                m_bucket["retries_sum"] += node.retries
+                m_bucket["total_tokens"] += in_tok + out_tok
+
+                r_bucket = by_repo.setdefault(
+                    node.repo,
+                    {
+                        "repo": node.repo,
+                        "nodes_total": 0,
+                        "nodes_done": 0,
+                        "nodes_failed": 0,
+                        "retries_sum": 0,
+                        "total_tokens": 0,
+                        "gates_open": 0,
+                        "gates_fixed": 0,
+                        "gates_fp": 0,
+                    },
+                )
+                r_bucket["nodes_total"] += 1
+                r_bucket["nodes_done"] += 1 if is_done else 0
+                r_bucket["nodes_failed"] += 1 if is_failed else 0
+                r_bucket["retries_sum"] += node.retries
+                r_bucket["total_tokens"] += in_tok + out_tok
+
+                for gf in node.gate_findings:
+                    if gf.status == "FIXED":
+                        gates_fixed += 1
+                        r_bucket["gates_fixed"] += 1
+                    elif gf.status == "FALSE_POSITIVE":
+                        gates_fp += 1
+                        r_bucket["gates_fp"] += 1
+                    else:
+                        gates_open += 1
+                        r_bucket["gates_open"] += 1
+
+                for line in node.logs:
+                    if "ERROR:" in line:
+                        msg = line.split("ERROR:", 1)[1].strip()
+                        short_err = re.sub(r"\s+", " ", msg)[:90]
+                        if short_err:
+                            error_counts[short_err] = error_counts.get(short_err, 0) + 1
+
+        terminal_runs = status_counts["COMPLETED"] + status_counts["FAILED"]
+        pass_rate = (
+            round((status_counts["COMPLETED"] / terminal_runs) * 100.0, 1)
+            if terminal_runs > 0
+            else 0.0
+        )
+        first_pass_rate = (
+            round((first_pass_nodes / finished_nodes) * 100.0, 1)
+            if finished_nodes > 0
+            else 0.0
+        )
+
+        model_rows = []
+        for m in by_model.values():
+            fin = m["nodes_done"] + m["nodes_failed"]
+            cnt = m["nodes_total"] or 1
+            model_rows.append(
+                {
+                    "model": m["model"],
+                    "nodes_total": m["nodes_total"],
+                    "nodes_done": m["nodes_done"],
+                    "nodes_failed": m["nodes_failed"],
+                    "pass_rate_pct": round((m["nodes_done"] / fin) * 100.0, 1) if fin else 0.0,
+                    "first_pass_rate_pct": round((m["first_pass"] / fin) * 100.0, 1) if fin else 0.0,
+                    "avg_retries": round(m["retries_sum"] / cnt, 2),
+                    "total_tokens": m["total_tokens"],
+                }
+            )
+        model_rows.sort(key=lambda x: (-x["nodes_total"], -x["pass_rate_pct"]))
+
+        repo_rows = []
+        for r in by_repo.values():
+            fin = r["nodes_done"] + r["nodes_failed"]
+            cnt = r["nodes_total"] or 1
+            repo_rows.append(
+                {
+                    "repo": r["repo"],
+                    "nodes_total": r["nodes_total"],
+                    "nodes_done": r["nodes_done"],
+                    "nodes_failed": r["nodes_failed"],
+                    "pass_rate_pct": round((r["nodes_done"] / fin) * 100.0, 1) if fin else 0.0,
+                    "avg_retries": round(r["retries_sum"] / cnt, 2),
+                    "total_tokens": r["total_tokens"],
+                    "gates_open": r["gates_open"],
+                    "gates_fixed": r["gates_fixed"],
+                    "gates_fp": r["gates_fp"],
+                }
+            )
+        repo_rows.sort(key=lambda x: (-x["nodes_total"], x["repo"]))
+
+        top_errors = [
+            {"message": msg, "count": cnt}
+            for msg, cnt in sorted(error_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+        ]
+
+        return {
+            "summary": {
+                "total_runs": len(runs),
+                "completed": status_counts["COMPLETED"],
+                "failed": status_counts["FAILED"],
+                "running": status_counts["RUNNING"],
+                "planned": status_counts["PLANNED"],
+                "paused": status_counts["PAUSED"],
+                "pass_rate_pct": pass_rate,
+                "first_pass_node_rate_pct": first_pass_rate,
+                "total_input_tokens": total_in,
+                "total_output_tokens": total_out,
+                "total_retries": total_retries,
+                "avg_duration_sec": round(sum(durations) / len(durations), 1) if durations else 0.0,
+                "gates_fixed": gates_fixed,
+                "gates_open": gates_open,
+                "gates_false_positive": gates_fp,
+            },
+            "by_model": model_rows,
+            "by_repo": repo_rows,
+            "top_errors": top_errors,
+        }

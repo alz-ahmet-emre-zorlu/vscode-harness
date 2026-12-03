@@ -407,7 +407,7 @@ export class OrchestratorBridge {
   constructor(
     private readonly backendUrl: string,
     private readonly llm: CopilotLlmClient,
-    private readonly extensionVersion = "0.3.1"
+    private readonly extensionVersion = "0.3.5"
   ) {}
 
   attachRunImages(runId: string, parts: vscode.LanguageModelDataPart[]): void {
@@ -461,6 +461,23 @@ export class OrchestratorBridge {
     runId: string
   ): Promise<{ run_id: string; goal: string; status: string; prompt: string }> {
     return this.requestJson(`/api/runs/${runId}/handoff`);
+  }
+
+  async instantiateBlueprint(
+    pipelineId: string,
+    variables: Record<string, string>,
+    extraGoal = "",
+    ticketKey = ""
+  ): Promise<BackendDagRun> {
+    return this.requestJson(`/api/pipelines/${encodeURIComponent(pipelineId)}/instantiate`, {
+      method: "POST",
+      body: JSON.stringify({
+        variables,
+        initial_status: "PLANNED",
+        extra_goal: extraGoal,
+        ticket_key: ticketKey,
+      }),
+    });
   }
 
   async listQueue(): Promise<Array<{ id: string; goal: string; status: string; run_id?: string | null }>> {
@@ -792,7 +809,8 @@ export class OrchestratorBridge {
     extraContext?: string,
     imageParts?: vscode.LanguageModelDataPart[],
     initialStatus: "PLANNED" | "RUNNING" = "PLANNED",
-    onWait?: (message: string) => void
+    onWait?: (message: string) => void,
+    ticketKey = ""
   ): Promise<BackendDagRun> {
     const manifest = await this.requestJson<{
       repos?: Record<string, { label?: string; stack?: string }>;
@@ -816,6 +834,7 @@ export class OrchestratorBridge {
 
     let nodes: Array<Record<string, unknown>> = [];
     let edges: Array<Record<string, unknown>> = [];
+    let plannerModel = preferredModel?.id ?? "";
 
     try {
       const reply = await this.llm.sendPrompt(
@@ -826,6 +845,7 @@ export class OrchestratorBridge {
         "planner",
         onWait
       );
+      if (reply.modelId) plannerModel = reply.modelId;
       const parsed = parseJsonLenient<Record<string, unknown>>(reply.text);
       const normalized = normalizePlannedDag(parsed, repoKeys, goal);
       nodes = normalized.nodes;
@@ -847,7 +867,14 @@ export class OrchestratorBridge {
 
     const created = await this.requestJson<BackendDagRun>("/api/runs", {
       method: "POST",
-      body: JSON.stringify({ goal, initial_status: initialStatus, nodes, edges }),
+      body: JSON.stringify({
+        goal,
+        initial_status: initialStatus,
+        planner_model: plannerModel,
+        ticket_key: ticketKey,
+        nodes,
+        edges,
+      }),
     });
     if (imageParts?.length) {
       this.attachRunImages(created.id, imageParts);
@@ -1053,6 +1080,7 @@ export class OrchestratorBridge {
           contract_touched: contractTouched,
           input_tokens: reply.inputTokens,
           output_tokens: reply.outputTokens,
+          model_id: reply.modelId,
         }),
       });
 
